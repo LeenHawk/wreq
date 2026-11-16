@@ -258,6 +258,11 @@ pub struct TlsOptions {
     /// **Default:** `None`
     pub sigalgs_list: Option<Cow<'static, str>>,
 
+    /// Certificate signature algorithm IDs advertised in ClientHello.
+    /// This does not change certificate verification. An empty list disables
+    /// the extension; `None` retains the backend default.
+    pub cert_signature_algorithms: Option<Cow<'static, [u16]>>,
+
     /// Cipher suite configuration string.
     ///
     /// Uses BoringSSL's mini-language to select, enable, and prioritize ciphers.
@@ -451,6 +456,16 @@ impl TlsOptionsBuilder {
         self
     }
 
+    /// Sets the independently advertised certificate signature algorithm IDs.
+    #[inline]
+    pub fn cert_signature_algorithms<T>(mut self, algorithms: T) -> Self
+    where
+        T: Into<Cow<'static, [u16]>>,
+    {
+        self.config.cert_signature_algorithms = Some(algorithms.into());
+        self
+    }
+
     /// Sets the cipher list.
     #[inline]
     pub fn cipher_list<T>(mut self, ciphers: T) -> Self
@@ -569,6 +584,7 @@ impl Default for TlsOptions {
             curves_list: None,
             cipher_list: None,
             sigalgs_list: None,
+            cert_signature_algorithms: None,
             certificate_compressors: None,
             extension_permutation: None,
             aes_hw_override: None,

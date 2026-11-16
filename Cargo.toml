@@ -353,3 +353,8 @@ path = "examples/keylog.rs"
 [[example]]
 name = "unix_socket"
 path = "examples/unix_socket.rs"
+
+[patch.crates-io]
+btls = { git = "https://github.com/LeenHawk/btls", rev = "c2361558f770181a2b90f7b5b01212b4f6075f14" }
+btls-sys = { git = "https://github.com/LeenHawk/btls", rev = "c2361558f770181a2b90f7b5b01212b4f6075f14" }
+tokio-btls = { git = "https://github.com/LeenHawk/btls", rev = "c2361558f770181a2b90f7b5b01212b4f6075f14" }

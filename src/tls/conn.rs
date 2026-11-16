@@ -17,7 +17,10 @@ use std::{
 use btls::{
     error::ErrorStack,
     ex_data::Index,
-    ssl::{Ssl, SslConnector, SslMethod, SslOptions, SslSessionCacheMode},
+    ssl::{
+        Ssl, SslConnector, SslMethod, SslOptions, SslSessionCacheMode, SslSignatureAlgorithm,
+        Tls13Cipher,
+    },
 };
 use ext::SslConnectorBuilderExt;
 use http::{Uri, Version};
@@ -39,6 +42,32 @@ use crate::{
 fn key_index() -> Result<Index<Ssl, Key>, ErrorStack> {
     static IDX: LazyLock<Result<Index<Ssl, Key>, ErrorStack>> = LazyLock::new(Ssl::new_ex_index);
     IDX.clone()
+}
+
+fn tls13_cipher(name: &str) -> Option<Tls13Cipher> {
+    match name {
+        "TLS_AES_128_GCM_SHA256" => Some(Tls13Cipher::AES_128_GCM_SHA256),
+        "TLS_AES_256_GCM_SHA384" => Some(Tls13Cipher::AES_256_GCM_SHA384),
+        "TLS_CHACHA20_POLY1305_SHA256" => Some(Tls13Cipher::CHACHA20_POLY1305_SHA256),
+        _ => None,
+    }
+}
+
+fn hardware_cipher_order(aes: bool) -> [Tls13Cipher; 3] {
+    use Tls13Cipher as C;
+    if aes {
+        [
+            C::AES_128_GCM_SHA256,
+            C::AES_256_GCM_SHA384,
+            C::CHACHA20_POLY1305_SHA256,
+        ]
+    } else {
+        [
+            C::CHACHA20_POLY1305_SHA256,
+            C::AES_128_GCM_SHA256,
+            C::AES_256_GCM_SHA384,
+        ]
+    }
 }
 
 /// Settings for [`TlsConnector`]
@@ -149,7 +178,7 @@ impl TlsConnector {
         // Set random AES hardware override
         if self.settings.random_aes_hw_override {
             let random = (crate::util::fast_random() & 1) == 0;
-            cfg.set_aes_hw_override(random);
+            cfg.set_tls13_ciphers(&hardware_cipher_order(random))?;
         }
 
         // Set ALPN protocols
@@ -179,7 +208,7 @@ impl TlsConnector {
         // Set ALPS protos
         if let Some(ref alps_values) = self.settings.alps_protocols {
             for alps in alps_values.iter() {
-                cfg.add_application_settings(alps.0)?;
+                cfg.add_application_settings(alps.0, None)?;
             }
 
             // By default, the new endpoint is used.
@@ -394,13 +423,39 @@ impl TlsConnectorBuilder {
         // Set TLS signature algorithms list
         set_option_ref_try!(opts, sigalgs_list, connector, set_sigalgs_list);
 
-        // Set TLS prreserve TLS 1.3 cipher list order
-        set_option!(
-            opts,
-            preserve_tls13_cipher_list,
-            connector,
-            set_preserve_tls13_cipher_list
-        );
+        let preserved_ciphers: Vec<_> = opts
+            .cipher_list
+            .as_deref()
+            .filter(|_| opts.preserve_tls13_cipher_list == Some(true))
+            .into_iter()
+            .flat_map(|list| list.split(':'))
+            .filter_map(tls13_cipher)
+            .collect();
+        if !preserved_ciphers.is_empty() {
+            connector
+                .set_tls13_ciphers(&preserved_ciphers)
+                .map_err(Error::tls)?;
+            let last = opts
+                .cipher_list
+                .as_deref()
+                .and_then(|list| list.split(':').next())
+                .is_some_and(|name| tls13_cipher(name).is_none());
+            connector.set_tls13_ciphers_last(last);
+        } else if let Some(aes) = opts.aes_hw_override {
+            connector
+                .set_tls13_ciphers(&hardware_cipher_order(aes))
+                .map_err(Error::tls)?;
+        }
+        if let Some(algorithms) = &opts.cert_signature_algorithms {
+            let algorithms: Vec<_> = algorithms
+                .iter()
+                .copied()
+                .map(SslSignatureAlgorithm::from)
+                .collect();
+            connector
+                .set_cert_signature_algorithms(&algorithms)
+                .map_err(Error::tls)?;
+        }
 
         // Set TLS cipher list
         set_option_ref_try!(opts, cipher_list, connector, set_cipher_list);
@@ -415,9 +470,6 @@ impl TlsConnectorBuilder {
 
         // Set TLS record size limit
         set_option!(opts, record_size_limit, connector, set_record_size_limit);
-
-        // Set TLS aes hardware override
-        set_option!(opts, aes_hw_override, connector, set_aes_hw_override);
 
         // Set TLS extension permutation
         if let Some(ref extension_permutation) = opts.extension_permutation {
@@ -444,7 +496,7 @@ impl TlsConnectorBuilder {
             alps_use_new_codepoint: opts.alps_use_new_codepoint,
             enable_ech_grease: opts.enable_ech_grease,
             key_shares: opts.key_shares.clone(),
-            random_aes_hw_override: opts.random_aes_hw_override,
+            random_aes_hw_override: opts.random_aes_hw_override && preserved_ciphers.is_empty(),
         };
 
         // If the session cache is disabled, we don't need to set up any callbacks.
