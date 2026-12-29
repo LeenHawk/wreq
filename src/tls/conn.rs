@@ -114,7 +114,8 @@ pub enum TlsBackend {
     /// A connector set with `ClientBuilder::tls_connector`.
     External {
         connector: Arc<dyn DynTlsConnector>,
-        alpn_protocols: &'static [AlpnProtocol],
+        /// The protocol the client is pinned to, if any.
+        alpn_protocol: Option<AlpnProtocol>,
         /// Set once every handshake is one with an HTTPS proxy.
         proxy: bool,
     },
@@ -204,10 +205,14 @@ impl TlsBackend {
             TlsBackend::Boring(tls) => perform_handshake(tls.setup_ssl2(descriptor)?, io).await,
             TlsBackend::External {
                 connector,
-                alpn_protocols,
+                alpn_protocol,
                 proxy,
             } => {
-                let alpn = alpn_protocols_for(descriptor.version(), Some(alpn_protocols))
+                let configured = match alpn_protocol.as_slice() {
+                    [] => &[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1],
+                    pinned => pinned,
+                };
+                let alpn = alpn_protocols_for(descriptor.version(), Some(configured))
                     .filter(|_| !proxy)
                     .unwrap_or_default();
                 external_handshake(&**connector, io, descriptor.uri(), alpn, *proxy).await
@@ -456,11 +461,7 @@ impl TlsConnectorBuilder {
         if let Some(connector) = self.external.clone() {
             return Ok(TlsBackend::External {
                 connector,
-                alpn_protocols: match self.alpn_protocol {
-                    Some(AlpnProtocol::HTTP2) => &[AlpnProtocol::HTTP2],
-                    Some(_) => &[AlpnProtocol::HTTP1],
-                    None => &[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1],
-                },
+                alpn_protocol: self.alpn_protocol,
                 proxy: false,
             });
         }

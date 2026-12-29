@@ -25,17 +25,6 @@ impl Verbose {
 
         Box::new(conn)
     }
-
-    /// Wraps a connection that is already boxed, without boxing it again unless it is traced.
-    pub(super) fn wrap_boxed(
-        &self,
-        conn: Box<dyn AsyncConnWithInfo>,
-    ) -> Box<dyn AsyncConnWithInfo> {
-        match self.0 && cfg!(feature = "tracing") {
-            true => self.wrap(conn),
-            false => conn,
-        }
-    }
 }
 
 #[cfg(feature = "tracing")]

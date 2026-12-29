@@ -82,12 +82,6 @@ impl AlpnProtocol {
         self.0
     }
 
-    #[cfg(test)]
-    #[inline]
-    fn encode(self) -> Bytes {
-        Self::encode_sequence(std::iter::once(&self))
-    }
-
     fn encode_sequence<'a, I>(items: I) -> Bytes
     where
         I: IntoIterator<Item = &'a AlpnProtocol>,
@@ -676,13 +670,13 @@ mod tests {
 
     #[test]
     fn alpn_protocol_encode_single() {
-        let alpn = AlpnProtocol::HTTP1.encode();
+        let alpn = AlpnProtocol::encode_sequence(&[AlpnProtocol::HTTP1]);
         assert_eq!(alpn, b"\x08http/1.1".as_ref());
 
-        let alpn = AlpnProtocol::HTTP2.encode();
+        let alpn = AlpnProtocol::encode_sequence(&[AlpnProtocol::HTTP2]);
         assert_eq!(alpn, b"\x02h2".as_ref());
 
-        let alpn = AlpnProtocol::HTTP3.encode();
+        let alpn = AlpnProtocol::encode_sequence(&[AlpnProtocol::HTTP3]);
         assert_eq!(alpn, b"\x02h3".as_ref());
     }
 }

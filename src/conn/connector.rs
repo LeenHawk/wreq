@@ -286,7 +286,7 @@ impl TransportConnector {
                 proxy: None,
             },
             MaybeHttpsStream::External(stream) => Conn {
-                stream: self.config.verbose.wrap_boxed(stream),
+                stream: self.config.verbose.wrap(stream),
                 tls_info: self.config.tls_info,
                 proxy: None,
             },
@@ -305,7 +305,7 @@ impl TransportConnector {
         let conn = match io {
             MaybeHttpsStream::Http(stream) => self.config.verbose.wrap(stream),
             MaybeHttpsStream::Https(stream) => self.config.verbose.wrap(TlsConn { stream }),
-            MaybeHttpsStream::External(stream) => self.config.verbose.wrap_boxed(stream),
+            MaybeHttpsStream::External(stream) => self.config.verbose.wrap(stream),
         };
 
         Ok(Conn {
