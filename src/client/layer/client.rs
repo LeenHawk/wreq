@@ -84,7 +84,6 @@ struct Config {
     retry_canceled_requests: bool,
     set_host: bool,
     ver: Ver,
-    reject_tls_options: bool,
 }
 
 #[derive(Debug)]
@@ -103,7 +102,6 @@ enum ErrorKind {
     ProxyConnect,
     UserUnsupportedRequestMethod,
     UserUnsupportedVersion,
-    UserUnsupportedTlsOptions,
     UserAbsoluteUriRequired,
     SendRequest,
 }
@@ -208,17 +206,6 @@ where
             if version == Some(Version::HTTP_2) {
                 warn!("Request requires HTTP/2, but the `http2` feature is disabled");
                 return Box::pin(future::err(e!(UserUnsupportedVersion).into()));
-            }
-
-            // A pooled connection would hide the conflict, so it is checked before checkout.
-            if tls_options.is_some() && self.inner.config.reject_tls_options {
-                return Box::pin(future::err(
-                    e!(
-                        UserUnsupportedTlsOptions,
-                        "request TLS options cannot be used with an external TLS connector"
-                    )
-                    .into(),
-                ));
             }
 
             if let Some(opts) = http1_options {
@@ -892,7 +879,6 @@ impl Builder {
                 retry_canceled_requests: true,
                 set_host: true,
                 ver: Ver::Auto,
-                reject_tls_options: false,
             },
             exec: exec.clone(),
             h1_builder: conn::http1::Builder::default(),
@@ -1010,15 +996,6 @@ impl Builder {
     #[cfg(feature = "cookies")]
     pub fn cookie_store(mut self, cookie_store: Option<Arc<dyn CookieStore>>) -> Self {
         self.cookie_store = cookie_store;
-        self
-    }
-
-    /// Fail requests that carry their own TLS options.
-    ///
-    /// Set when an external TLS connector is installed, which cannot apply them.
-    #[inline]
-    pub fn reject_tls_options(mut self, enabled: bool) -> Self {
-        self.config.reject_tls_options = enabled;
         self
     }
 

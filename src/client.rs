@@ -72,7 +72,7 @@ use crate::{
     retry,
     rt::{Executor, Timer},
     tls::{
-        AlpnProtocol, DynTlsConnector, TlsConnection, TlsConnector, TlsIo, TlsOptions, TlsVersion,
+        AlpnProtocol, DynTlsConnector, TlsConnector, TlsOptions, TlsVersion,
         keylog::KeyLog,
         session::{IntoTlsSessionCache, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -455,6 +455,29 @@ impl tower::Service<Request> for &'_ Client {
     }
 }
 
+// ===== impl Config =====
+
+impl Config {
+    /// Returns a built-in TLS setting that an external TLS connector would silently ignore.
+    fn tls_connector_conflict(&self) -> Option<&'static str> {
+        self.tls_connector.as_ref()?;
+        [
+            ("tls_options", self.tls_options.is_some()),
+            ("tls_identity", self.tls_identity.is_some()),
+            ("tls_cert_store", self.tls_cert_store.is_some()),
+            ("tls_keylog", self.tls_keylog.is_some()),
+            ("tls_min_version", self.tls_min_version.is_some()),
+            ("tls_max_version", self.tls_max_version.is_some()),
+            ("tls_session_cache", self.tls_session_cache.is_some()),
+            ("tls_sni", !self.tls_sni),
+            ("tls_verify", !self.tls_verify),
+            ("tls_verify_hostname", !self.tls_verify_hostname),
+        ]
+        .into_iter()
+        .find_map(|(name, set)| set.then_some(name))
+    }
+}
+
 // ===== impl ClientBuilder =====
 
 impl ClientBuilder {
@@ -471,29 +494,10 @@ impl ClientBuilder {
             return Err(err);
         }
 
-        // An external TLS connector owns the TLS configuration, so reject built-in settings
-        // that it would silently ignore.
-        if config.tls_connector.is_some() {
-            let conflict = [
-                ("tls_options", config.tls_options.is_some()),
-                ("tls_identity", config.tls_identity.is_some()),
-                ("tls_cert_store", config.tls_cert_store.is_some()),
-                ("tls_keylog", config.tls_keylog.is_some()),
-                ("tls_min_version", config.tls_min_version.is_some()),
-                ("tls_max_version", config.tls_max_version.is_some()),
-                ("tls_session_cache", config.tls_session_cache.is_some()),
-                ("tls_sni", !config.tls_sni),
-                ("tls_verify", !config.tls_verify),
-                ("tls_verify_hostname", !config.tls_verify_hostname),
-            ]
-            .into_iter()
-            .find_map(|(name, set)| set.then_some(name));
-
-            if let Some(name) = conflict {
-                return Err(Error::builder(format!(
-                    "`{name}` has no effect with `tls_connector`; configure the connector instead"
-                )));
-            }
+        if let Some(name) = config.tls_connector_conflict() {
+            return Err(Error::builder(format!(
+                "`{name}` has no effect with `tls_connector`; configure the connector instead"
+            )));
         }
 
         // Prepare proxies
@@ -585,8 +589,7 @@ impl ClientBuilder {
                 .build(config.tls_options, config.connector_layers)?;
 
             #[allow(unused_mut)]
-            let mut builder = HttpClient::builder(config.executor)
-                .reject_tls_options(config.tls_connector.is_some());
+            let mut builder = HttpClient::builder(config.executor);
 
             #[cfg(feature = "cookies")]
             {
@@ -635,6 +638,7 @@ impl ClientBuilder {
             let service = ServiceBuilder::new()
                 .layer(ConfigServiceLayer::new(
                     config.https_only,
+                    config.tls_connector.is_some(),
                     config.headers,
                     config.orig_headers,
                 ))
@@ -1531,21 +1535,14 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets a TLS connector that performs every TLS handshake of the client instead of the
-    /// built-in BoringSSL backend.
+    /// Sets a connector that performs every TLS handshake of the client, including those with
+    /// HTTPS proxies, in place of the built-in BoringSSL backend.
     ///
-    /// The connector owns the whole TLS configuration. Building the client fails if
-    /// [`tls_options`](Self::tls_options), [`emulation`](Self::emulation) with TLS options, or
-    /// any other `tls_*` setting except [`tls_info`](Self::tls_info) is also set, and a request
-    /// that carries its own TLS options fails.
-    ///
-    /// See [`TlsConnector`] for what the connector receives and must return.
-    pub fn tls_connector<C>(mut self, connector: C) -> ClientBuilder
-    where
-        C: TlsConnector<TlsIo> + Send + Sync + 'static,
-        C::Connection: TlsConnection,
-        C::Error: Into<BoxError>,
-    {
+    /// The connector owns the TLS configuration. Building the client fails if a built-in TLS
+    /// setting other than [`tls_info`](Self::tls_info) has a non-default value, which includes
+    /// [`tls_options`](Self::tls_options) and an [`emulation`](Self::emulation) with TLS
+    /// options. A request that carries its own TLS options fails as well.
+    pub fn tls_connector(mut self, connector: impl TlsConnector) -> ClientBuilder {
         self.config.tls_connector = Some(Arc::new(connector));
         self
     }

@@ -5,11 +5,9 @@
 mod tls_cert;
 
 use std::{
-    io,
     net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
 };
 
 use btls::{
@@ -24,30 +22,25 @@ use hyper_util::{
     server::conn::auto,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
 use tokio_btls::SslStream;
 use wreq::{
     Client, Emulation, Proxy, Version,
-    tls::{AlpnProtocol, TlsConnection, TlsConnector, TlsInfo, TlsOptions, TlsPeer},
+    tls::{AlpnProtocol, TlsConnector, TlsInfo, TlsOptions, TlsPeer},
 };
 
-/// The host and ALPN protocols of a [`TlsPeer`].
-type Peer = (String, Vec<&'static [u8]>);
+/// What a connector was asked for: the host, the ALPN protocols and whether it is a proxy.
+type Peer = (String, Vec<&'static [u8]>, bool);
 
-/// The ALPN protocol selected in each handshake a proxy accepted.
-type Hops = Arc<Mutex<Vec<Option<Vec<u8>>>>>;
-
-/// A connector that records each peer and offers the ALPN list it is given, or `offer`.
+/// A BoringSSL connector that records each peer and offers `offer`, or else the peer's ALPN list.
 #[derive(Clone)]
 struct TestConnector {
     ssl: SslConnector,
     offer: Option<&'static [u8]>,
     peers: Arc<Mutex<Vec<Peer>>>,
 }
-
-struct TestStream<Io>(SslStream<Io>);
 
 impl TestConnector {
     fn new(root: &X509) -> TestConnector {
@@ -69,16 +62,16 @@ impl<Io> TlsConnector<Io> for TestConnector
 where
     Io: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
 {
-    type Connection = TestStream<Io>;
+    type Connection = SslStream<Io>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
-    async fn connect(&self, io: Io, peer: TlsPeer) -> Result<Self::Connection, Self::Error> {
+    async fn connect(&self, io: Io, peer: TlsPeer<'_>) -> Result<Self::Connection, Self::Error> {
         let alpn: Vec<_> = peer
             .alpn_protocols()
             .iter()
             .map(AlpnProtocol::as_bytes)
             .collect();
-        let wire: Vec<u8> = match self.offer {
+        let wire = match self.offer {
             Some(offer) => offer.to_vec(),
             None => alpn
                 .iter()
@@ -88,7 +81,7 @@ where
         self.peers
             .lock()
             .unwrap()
-            .push((peer.host().to_owned(), alpn));
+            .push((peer.host().to_owned(), alpn, peer.is_proxy()));
 
         let mut ssl = self.ssl.configure()?;
         if !wire.is_empty() {
@@ -96,141 +89,101 @@ where
         }
         let mut stream = SslStream::new(ssl.into_ssl(peer.host())?, io)?;
         Pin::new(&mut stream).connect().await?;
-        Ok(TestStream(stream))
-    }
-}
-
-impl<Io> TlsConnection for TestStream<Io>
-where
-    Io: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
-{
-    fn negotiated_alpn(&self) -> Option<&[u8]> {
-        self.0.ssl().selected_alpn_protocol()
+        Ok(stream)
     }
 
-    fn peer_certificate_chain(&self) -> Option<Vec<Vec<u8>>> {
-        let chain = self.0.ssl().peer_cert_chain()?;
+    fn negotiated_alpn(stream: &Self::Connection) -> Option<&[u8]> {
+        stream.ssl().selected_alpn_protocol()
+    }
+
+    fn peer_certificate_chain(stream: &Self::Connection) -> Option<Vec<Vec<u8>>> {
+        let chain = stream.ssl().peer_cert_chain()?;
         chain.iter().map(|cert| cert.to_der().ok()).collect()
     }
 }
 
-impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for TestStream<Io> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TestStream<Io> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
-fn acceptor(cert: &X509, key: &PKey<Private>) -> SslAcceptor {
+/// Accepts TLS connections that select `h2` or `http/1.1`.
+fn accept_tls<F, Fut>(cert: &X509, key: &PKey<Private>, serve: F) -> SocketAddr
+where
+    F: Fn(SslStream<TcpStream>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
     acceptor.set_certificate(cert).unwrap();
     acceptor.set_private_key(key).unwrap();
     acceptor.set_alpn_select_callback(|_, client| {
         btls::ssl::select_next_proto(b"\x02h2\x08http/1.1", client).ok_or(AlpnError::NOACK)
     });
-    acceptor.build()
-}
+    let acceptor = acceptor.build();
 
-/// Serves HTTP/1 and HTTP/2 over TLS.
-async fn serve(cert: &X509, key: &PKey<Private>) -> SocketAddr {
-    let acceptor = acceptor(cert, key);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let listener = TcpListener::from_std(listener).unwrap();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let ssl = Ssl::new(acceptor.context()).unwrap();
-            tokio::spawn(async move {
-                let mut stream = SslStream::new(ssl, tcp).unwrap();
-                if Pin::new(&mut stream).accept().await.is_err() {
-                    return;
-                }
-                let service = service_fn(|_: Request<Incoming>| async {
-                    Ok::<_, hyper::Error>(Response::new(Full::<bytes::Bytes>::from("hello")))
-                });
-                let _ = auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
+            let mut stream = SslStream::new(ssl, tcp).unwrap();
+            if Pin::new(&mut stream).accept().await.is_ok() {
+                tokio::spawn(serve(stream));
+            }
         }
     });
     addr
 }
 
-/// Accepts CONNECT over TLS and returns the ALPN protocol of each accepted handshake.
-async fn serve_https_proxy(cert: &X509, key: &PKey<Private>) -> (SocketAddr, Hops) {
-    let acceptor = acceptor(cert, key);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hops: Hops = Arc::default();
-    let seen = hops.clone();
-    tokio::spawn(async move {
-        while let Ok((tcp, _)) = listener.accept().await {
-            let ssl = Ssl::new(acceptor.context()).unwrap();
-            let seen = seen.clone();
-            tokio::spawn(async move {
-                let mut stream = SslStream::new(ssl, tcp).unwrap();
-                if Pin::new(&mut stream).accept().await.is_err() {
-                    return;
-                }
-                let alpn = stream.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
-                seen.lock().unwrap().push(alpn);
+/// Serves HTTP/1 and HTTP/2 over TLS.
+fn serve(cert: &X509, key: &PKey<Private>) -> SocketAddr {
+    accept_tls(cert, key, |stream| async move {
+        let service = service_fn(|_: Request<Incoming>| async {
+            Ok::<_, hyper::Error>(Response::new(Full::<bytes::Bytes>::from("hello")))
+        });
+        let _ = auto::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    })
+}
 
-                let mut stream = BufReader::new(stream);
-                let mut request = String::new();
-                while !request.ends_with("\r\n\r\n") {
-                    if stream.read_line(&mut request).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                }
-                let target = request.strip_prefix("CONNECT ").expect("CONNECT request");
-                let port = target
-                    .split(' ')
-                    .next()
-                    .unwrap()
-                    .rsplit(':')
-                    .next()
-                    .unwrap();
-                let mut upstream = TcpStream::connect(format!("127.0.0.1:{port}"))
-                    .await
-                    .unwrap();
-                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-                stream.flush().await.unwrap();
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
-            });
+/// Serves CONNECT over TLS, and answers any other request itself.
+fn serve_https_proxy(cert: &X509, key: &PKey<Private>) -> SocketAddr {
+    accept_tls(cert, key, |stream| async move {
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            if stream.read_line(&mut request).await.unwrap_or(0) == 0 {
+                return;
+            }
         }
-    });
-    (addr, hops)
+        let Some(target) = request.strip_prefix("CONNECT ") else {
+            let response = b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\nproxied";
+            let _ = stream.write_all(response).await;
+            return;
+        };
+        let port = target
+            .split(' ')
+            .next()
+            .unwrap()
+            .rsplit(':')
+            .next()
+            .unwrap();
+        let mut upstream = TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    })
 }
 
 fn test_cert() -> (X509, PKey<Private>) {
     tls_cert::self_signed("wreq.test", [127, 0, 0, 1].into())
 }
 
+const HTTP1: &[u8] = b"http/1.1";
+
 const DEFAULT_ALPN: &[&[u8]] = if cfg!(feature = "http2") {
-    &[b"h2", b"http/1.1"]
+    &[b"h2", HTTP1]
 } else {
-    &[b"http/1.1"]
+    &[HTTP1]
 };
 
 const DEFAULT_VERSION: Version = if cfg!(feature = "http2") {
@@ -242,7 +195,7 @@ const DEFAULT_VERSION: Version = if cfg!(feature = "http2") {
 #[tokio::test]
 async fn handshakes_go_through_the_connector() {
     let (cert, key) = test_cert();
-    let addr = serve(&cert, &key).await;
+    let addr = serve(&cert, &key);
     let url = format!("https://wreq.test:{}/", addr.port());
     let connector = TestConnector::new(&cert);
     let client = Client::builder()
@@ -258,21 +211,14 @@ async fn handshakes_go_through_the_connector() {
     let info = response.extensions().get::<TlsInfo>().unwrap();
     assert_eq!(info.peer_certificate().unwrap(), cert.to_der().unwrap());
     assert_eq!(response.text().await.unwrap(), "hello");
-    assert_eq!(
-        connector.peers(),
-        [("wreq.test".to_owned(), DEFAULT_ALPN.to_vec())]
-    );
+    let peer = ("wreq.test".to_owned(), DEFAULT_ALPN.to_vec(), false);
+    assert_eq!(connector.peers(), [peer]);
 
-    // A pinned version narrows the list, and the pool keeps that connection apart.
-    let response = client
-        .get(&url)
-        .version(Version::HTTP_11)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.version(), Version::HTTP_11);
-    let http1: &[u8] = b"http/1.1";
-    assert_eq!(connector.peers(), [("wreq.test".to_owned(), vec![http1])]);
+    // A pinned version narrows the list.
+    let pinned = client.get(&url).version(Version::HTTP_11).send().await;
+    assert_eq!(pinned.unwrap().version(), Version::HTTP_11);
+    let peer = ("wreq.test".to_owned(), vec![HTTP1], false);
+    assert_eq!(connector.peers(), [peer]);
 
     // The connector, not the client, decides whether the server certificate is trusted.
     let (other, _) = test_cert();
@@ -287,35 +233,38 @@ async fn handshakes_go_through_the_connector() {
 }
 
 #[tokio::test]
-async fn https_proxy_hop_and_tunnel_use_the_connector() {
+async fn proxy_handshakes_are_marked_and_offer_no_alpn() {
     let (cert, key) = test_cert();
-    let addr = serve(&cert, &key).await;
-    let (proxy, hops) = serve_https_proxy(&cert, &key).await;
+    let addr = serve(&cert, &key);
+    let proxy = serve_https_proxy(&cert, &key);
     let connector = TestConnector::new(&cert);
     let client = Client::builder()
         .proxy(Proxy::all(format!("https://{proxy}")).unwrap())
         .tls_connector(connector.clone())
         .build()
         .unwrap();
+    let hop = ("127.0.0.1".to_owned(), vec![], true);
 
-    // The proxy server only checks the port, so `wreq.test` needs no resolution here.
+    // The test proxy only reads the port, so `wreq.test` needs no resolution here.
     let url = format!("https://wreq.test:{}/", addr.port());
     let response = client.get(&url).send().await.unwrap();
     assert_eq!(response.version(), DEFAULT_VERSION);
+    let target = ("wreq.test".to_owned(), DEFAULT_ALPN.to_vec(), false);
+    assert_eq!(connector.peers(), [hop.clone(), target]);
+
+    // A plain target is forwarded over the proxy connection, whatever version it pins.
+    let forwarded = client.get("http://wreq.test/").version(Version::HTTP_11);
     assert_eq!(
-        connector.peers(),
-        [
-            ("127.0.0.1".to_owned(), vec![]),
-            ("wreq.test".to_owned(), DEFAULT_ALPN.to_vec()),
-        ]
+        forwarded.send().await.unwrap().text().await.unwrap(),
+        "proxied"
     );
-    assert_eq!(*hops.lock().unwrap(), [None]);
+    assert_eq!(connector.peers(), [hop]);
 }
 
 #[tokio::test]
-async fn negotiating_h2_where_it_is_not_allowed_fails() {
+async fn a_protocol_the_client_cannot_use_fails_the_handshake() {
     let (cert, key) = test_cert();
-    let addr = serve(&cert, &key).await;
+    let addr = serve(&cert, &key);
     let mut connector = TestConnector::new(&cert);
     connector.offer = Some(b"\x02h2");
     let client = Client::builder()
@@ -328,16 +277,13 @@ async fn negotiating_h2_where_it_is_not_allowed_fails() {
 
     let url = format!("https://wreq.test:{}/", addr.port());
     let error = client.get(&url).send().await.unwrap_err();
-    assert!(
-        format!("{error:?}").contains("negotiated `h2`"),
-        "{error:?}"
-    );
+    assert!(format!("{error:?}").contains("ALPN protocol"), "{error:?}");
 }
 
 #[tokio::test]
 async fn built_in_tls_settings_conflict_with_the_connector() {
     let (cert, key) = test_cert();
-    let addr = serve(&cert, &key).await;
+    let addr = serve(&cert, &key);
     let builder = || Client::builder().tls_connector(TestConnector::new(&cert));
 
     let options = builder().tls_options(TlsOptions::default()).build();
@@ -347,22 +293,22 @@ async fn built_in_tls_settings_conflict_with_the_connector() {
     let error = builder().tls_verify(false).build().err().unwrap();
     assert!(format!("{error:?}").contains("tls_verify"), "{error:?}");
 
-    // Request options are refused even when a pooled connection could serve the request.
+    // Request options are refused even when a pooled connection could serve the request: both
+    // emulations use the same group, so the requests share a pool key.
     let client = builder()
         .no_proxy()
         .resolve("wreq.test", addr)
         .build()
         .unwrap();
     let url = format!("https://wreq.test:{}/", addr.port());
-    client.get(&url).send().await.unwrap();
-    let emulation = Emulation::builder()
+    let plain = Emulation::builder().build(Default::default());
+    let warm = client.get(&url).emulation(plain).send().await.unwrap();
+    warm.bytes().await.unwrap();
+    let with_tls = Emulation::builder()
         .tls_options(TlsOptions::default())
         .build(Default::default());
-    let error = client
-        .get(&url)
-        .emulation(emulation)
-        .send()
-        .await
-        .unwrap_err();
+    let refused = client.get(&url).emulation(with_tls).send().await;
+    let error = refused.unwrap_err();
+    assert!(error.is_builder(), "{error:?}");
     assert!(format!("{error:?}").contains("TLS options"), "{error:?}");
 }

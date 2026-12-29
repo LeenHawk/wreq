@@ -37,6 +37,7 @@ pub(crate) struct RequestOptions {
 /// Configuration for the [`ConfigService`].
 struct Config {
     https_only: bool,
+    reject_tls_options: bool,
     headers: HeaderMap,
     orig_headers: RequestConfig<OrigHeaderMap>,
     default_headers: RequestConfig<DefaultHeaders>,
@@ -66,11 +67,20 @@ impl_request_config_value!(RequestOptions);
 
 impl ConfigServiceLayer {
     /// Creates a new [`ConfigServiceLayer`].
-    pub fn new(https_only: bool, headers: HeaderMap, orig_headers: OrigHeaderMap) -> Self {
+    ///
+    /// `reject_tls_options` fails requests that carry their own TLS options, which an external
+    /// TLS connector cannot apply.
+    pub fn new(
+        https_only: bool,
+        reject_tls_options: bool,
+        headers: HeaderMap,
+        orig_headers: OrigHeaderMap,
+    ) -> Self {
         let org_headers = (!orig_headers.is_empty()).then_some(orig_headers);
         ConfigServiceLayer {
             config: Arc::new(Config {
                 https_only,
+                reject_tls_options,
                 headers,
                 orig_headers: RequestConfig::new(org_headers),
                 default_headers: RequestConfig::new(Some(true)),
@@ -113,6 +123,15 @@ where
         // check if the request URI scheme is valid.
         if !(uri.is_http() || uri.is_https()) || (self.config.https_only && !uri.is_https()) {
             return Either::Right(future::err(Error::uri_bad_scheme(uri.clone()).into()));
+        }
+
+        // A pooled connection would hide the conflict, so it is checked before checkout.
+        if self.config.reject_tls_options
+            && RequestConfig::<RequestOptions>::get(req.extensions())
+                .is_some_and(|options| options.tls_options.is_some())
+        {
+            let error = "request TLS options cannot be used with an external TLS connector";
+            return Either::Right(future::err(Error::builder(error).into()));
         }
 
         // check if the request ignores the default headers.

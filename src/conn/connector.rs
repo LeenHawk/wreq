@@ -33,7 +33,7 @@ use crate::{
     tls::{
         TlsOptions,
         conn::{
-            EstablishedConn, HttpsConnector, MaybeHttpsStream, TlsConnector, TlsConnectorBuilder,
+            EstablishedConn, HttpsConnector, MaybeHttpsStream, TlsBackend, TlsConnectorBuilder,
         },
     },
 };
@@ -86,7 +86,7 @@ pub struct TransportConnector {
     config: Config,
     #[cfg(feature = "socks")]
     resolver: DynResolver,
-    tls: TlsConnector,
+    tls: TlsBackend,
     http: HttpConnector,
     builder: Arc<TlsConnectorBuilder>,
 }
@@ -108,7 +108,7 @@ impl ConnectorBuilder {
             #[cfg(feature = "socks")]
             resolver: resolver.clone(),
             http: HttpConnector::new(resolver, TcpConnector::new()),
-            builder: TlsConnector::builder(),
+            builder: TlsBackend::builder(),
         }
     }
 
@@ -233,9 +233,8 @@ impl TransportConnector {
         //
         // https://www.openssl.org/docs/man1.1.1/man3/SSL_connect.html#NOTES
         //
-        // An external TLS connector hides the socket, so Nagle could not be re-enabled
-        // afterwards; the configured value is kept for the handshake instead.
-        if https && !self.config.nodelay && !self.tls.is_external() {
+        // An external TLS connector hides the socket, so Nagle could not be re-enabled.
+        if https && !self.config.nodelay && matches!(self.tls, TlsBackend::Boring(_)) {
             http.set_nodelay(true);
         }
 
@@ -287,7 +286,7 @@ impl TransportConnector {
                 proxy: None,
             },
             MaybeHttpsStream::External(stream) => Conn {
-                stream: self.config.verbose.wrap(stream),
+                stream: self.config.verbose.wrap_boxed(stream),
                 tls_info: self.config.tls_info,
                 proxy: None,
             },
@@ -306,7 +305,7 @@ impl TransportConnector {
         let conn = match io {
             MaybeHttpsStream::Http(stream) => self.config.verbose.wrap(stream),
             MaybeHttpsStream::Https(stream) => self.config.verbose.wrap(TlsConn { stream }),
-            MaybeHttpsStream::External(stream) => self.config.verbose.wrap(stream),
+            MaybeHttpsStream::External(stream) => self.config.verbose.wrap_boxed(stream),
         };
 
         Ok(Conn {

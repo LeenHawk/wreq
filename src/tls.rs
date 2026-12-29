@@ -17,8 +17,8 @@ pub use btls::ssl::{EchGreaseAead, ExtensionType, KeyShare, Tls13Cipher};
 use bytes::{BufMut, Bytes, BytesMut};
 use compress::CertificateCompressor;
 
-pub(crate) use self::connector::{DynTlsConnector, ExternalStream};
-pub use self::connector::{TlsConnection, TlsConnector, TlsIo, TlsPeer};
+pub(crate) use self::connector::DynTlsConnector;
+pub use self::connector::{TlsConnector, TlsIo, TlsPeer};
 
 /// Http extension carrying extra TLS layer information.
 /// Made available to clients on responses when `tls_info` is set.
@@ -76,7 +76,7 @@ impl AlpnProtocol {
     /// Prefer HTTP/3
     pub const HTTP3: AlpnProtocol = AlpnProtocol(b"h3");
 
-    /// Returns the protocol identifier as sent on the wire, without a length prefix.
+    /// Returns the protocol identifier without a length prefix.
     #[inline]
     pub const fn as_bytes(&self) -> &'static [u8] {
         self.0

@@ -1,7 +1,7 @@
 //! Extension point for TLS implementations that live outside this crate.
 
 use std::{
-    borrow::Cow,
+    error::Error,
     fmt,
     future::Future,
     io::{self, IoSlice},
@@ -11,121 +11,121 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use http::Uri;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower::BoxError;
 
 use super::{AlpnProtocol, TlsInfo};
-use crate::conn::{Connected, Connection};
+use crate::conn::{AsyncConnWithInfo, Connected, Connection, TlsInfoFactory};
 
-/// Performs TLS handshakes for a [`Client`](crate::Client) in place of the built-in BoringSSL
-/// backend.
+/// Performs the TLS handshakes of a [`Client`](crate::Client) in place of the built-in BoringSSL
+/// backend, once installed with
+/// [`ClientBuilder::tls_connector`](crate::ClientBuilder::tls_connector).
 ///
-/// Install an implementation with
-/// [`ClientBuilder::tls_connector`](crate::ClientBuilder::tls_connector), which takes a
-/// `TlsConnector<TlsIo>` whose connection implements [`TlsConnection`]. The connector owns the
-/// whole TLS configuration: trust roots, verification, SNI, protocol versions and the ALPN list
-/// it sends.
+/// The connector owns the whole TLS configuration: trust roots, verification, SNI, protocol
+/// versions and the ALPN list it sends. `connect` runs once for every TLS handshake of the
+/// client, including the one with an HTTPS proxy and the one with the target inside a proxy
+/// tunnel.
 ///
-/// `connect` is called once for every TLS handshake of the client, including the handshake with
-/// an HTTPS proxy and the handshake with the target inside a proxy tunnel. The client keeps one
-/// connector for its lifetime and shares it between connection attempts.
-///
-/// Implementations are usually generic over `Io`, bounded by the I/O traits their TLS library
-/// needs, so that they do not depend on [`TlsIo`].
-pub trait TlsConnector<Io> {
+/// Implement it for every `Io` the TLS library accepts, so that `Connection` can be the
+/// library's own stream type.
+pub trait TlsConnector<Io = TlsIo>: Send + Sync + 'static {
     /// The established TLS stream.
-    type Connection;
+    type Connection: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static;
 
-    /// The error returned when the handshake fails.
-    type Error;
+    /// The error of a failed handshake.
+    type Error: Into<Box<dyn Error + Send + Sync>>;
 
     /// Runs a client handshake with `peer` over `io`.
     fn connect(
         &self,
         io: Io,
-        peer: TlsPeer,
+        peer: TlsPeer<'_>,
     ) -> impl Future<Output = Result<Self::Connection, Self::Error>> + Send;
-}
 
-/// An established TLS stream returned by a [`TlsConnector`].
-pub trait TlsConnection: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {
     /// Returns the ALPN protocol the server selected, if any.
     ///
-    /// `h2` makes the client speak HTTP/2 on this connection; anything else means HTTP/1.
-    fn negotiated_alpn(&self) -> Option<&[u8]>;
+    /// The handshake fails if it is not one of [`TlsPeer::alpn_protocols`]. `h2` makes the
+    /// client speak HTTP/2 on the connection.
+    fn negotiated_alpn(connection: &Self::Connection) -> Option<&[u8]>;
 
     /// Returns the DER encoded certificate chain of the peer, leaf first.
     ///
-    /// Only read when [`ClientBuilder::tls_info`](crate::ClientBuilder::tls_info) is enabled.
-    fn peer_certificate_chain(&self) -> Option<Vec<Vec<u8>>> {
+    /// Only called when [`ClientBuilder::tls_info`](crate::ClientBuilder::tls_info) is enabled.
+    fn peer_certificate_chain(_connection: &Self::Connection) -> Option<Vec<Vec<u8>>> {
         None
     }
 }
 
 /// The peer of one TLS handshake.
-#[derive(Debug, Clone)]
-pub struct TlsPeer {
-    uri: Uri,
-    alpn: Cow<'static, [AlpnProtocol]>,
+#[derive(Debug, Clone, Copy)]
+pub struct TlsPeer<'a> {
+    pub(super) host: &'a str,
+    pub(super) alpn: &'a [AlpnProtocol],
+    pub(super) is_proxy: bool,
 }
 
-/// The transport a TLS handshake runs over.
+/// The transport a TLS handshake runs over: a TCP stream, a Unix socket, a proxy tunnel or
+/// another TLS stream.
 ///
-/// It is a TCP stream, a Unix socket, a proxy tunnel or another TLS stream, with the concrete
-/// type erased. It implements tokio's [`AsyncRead`] and [`AsyncWrite`] under every runtime
-/// feature; with `compio-rt` it must stay on the thread that created it.
+/// It implements tokio's [`AsyncRead`] and [`AsyncWrite`] under every runtime feature. With
+/// `compio-rt` it must stay on the thread that created it.
 pub struct TlsIo(Box<dyn Io>);
 
-trait Io: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
+trait Io: AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin {}
 
-impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin> Io for T {}
+impl<T: AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin> Io for T {}
 
-/// A [`TlsConnector`] with its associated types erased.
+/// A [`TlsConnector`] with its types erased.
 pub(crate) trait DynTlsConnector: Send + Sync {
-    fn connect(
-        &self,
+    /// Runs the handshake and checks the negotiated protocol against `peer`.
+    fn connect<'a>(
+        &'a self,
         io: TlsIo,
-        peer: TlsPeer,
-    ) -> BoxFuture<'_, Result<Box<dyn TlsConnection>, BoxError>>;
+        peer: TlsPeer<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn AsyncConnWithInfo>, BoxError>>;
 }
 
-/// A TLS stream established by an external [`TlsConnector`].
-pub(crate) struct ExternalStream {
-    stream: Box<dyn TlsConnection>,
+/// The stream of a [`TlsConnector`] with what the client keeps about its transport.
+struct ExternalConn<C: TlsConnector> {
+    stream: C::Connection,
     connected: Connected,
 }
 
 // ===== impl TlsPeer =====
 
-impl TlsPeer {
-    pub(crate) fn new(uri: Uri, alpn: Option<Cow<'static, [AlpnProtocol]>>) -> TlsPeer {
-        TlsPeer {
-            uri,
-            alpn: alpn.unwrap_or_default(),
-        }
+impl<'a> TlsPeer<'a> {
+    /// Returns the DNS name or IP address to verify the certificate against. It is never empty,
+    /// and IPv6 addresses come without brackets.
+    pub fn host(&self) -> &'a str {
+        self.host
     }
 
-    /// Returns the host to verify the certificate against, and to send as SNI when it is a DNS
-    /// name. IPv6 addresses come without brackets.
-    pub fn host(&self) -> &str {
-        super::conn::TlsConnector::normalize_host(self.uri.host().unwrap_or_default())
+    /// Returns the ALPN protocols the client can use on this connection, in the order the
+    /// built-in backend offers them.
+    ///
+    /// The list is empty for an HTTPS proxy, holds one protocol when the client or the request
+    /// is pinned to an HTTP version, and is `h2`, `http/1.1` otherwise. A connector may offer
+    /// them in another order, offer fewer, or offer none.
+    pub fn alpn_protocols(&self) -> &'a [AlpnProtocol] {
+        self.alpn
     }
 
-    /// Returns the ALPN protocols the built-in backend would offer in this handshake, in
-    /// preference order.
-    ///
-    /// The list is empty for the handshake with an HTTPS proxy, holds one protocol when the
-    /// client or the request is pinned to an HTTP version, and is `h2`, `http/1.1` otherwise.
-    ///
-    /// A connector may offer these in another order, offer fewer, or offer none. The handshake
-    /// is rejected if the server selects `h2` when `h2` is not in this list.
-    pub fn alpn_protocols(&self) -> &[AlpnProtocol] {
-        &self.alpn
+    /// Returns whether the peer is an HTTPS proxy rather than the target of a request.
+    pub fn is_proxy(&self) -> bool {
+        self.is_proxy
     }
 }
 
 // ===== impl TlsIo =====
+
+impl TlsIo {
+    pub(super) fn new<T>(io: T) -> TlsIo
+    where
+        T: AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin + 'static,
+    {
+        TlsIo(Box::new(io))
+    }
+}
 
 impl fmt::Debug for TlsIo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -155,20 +155,6 @@ impl AsyncWrite for TlsIo {
     }
 
     #[inline]
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
-    }
-
-    #[inline]
-    fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
-    }
-
-    #[inline]
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.0).poll_flush(cx)
     }
@@ -181,78 +167,59 @@ impl AsyncWrite for TlsIo {
 
 // ===== impl DynTlsConnector =====
 
-impl<C> DynTlsConnector for C
-where
-    C: TlsConnector<TlsIo> + Send + Sync,
-    C::Connection: TlsConnection,
-    C::Error: Into<BoxError>,
-{
-    fn connect(
-        &self,
+impl<C: TlsConnector> DynTlsConnector for C {
+    fn connect<'a>(
+        &'a self,
         io: TlsIo,
-        peer: TlsPeer,
-    ) -> BoxFuture<'_, Result<Box<dyn TlsConnection>, BoxError>> {
+        peer: TlsPeer<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn AsyncConnWithInfo>, BoxError>> {
         Box::pin(async move {
-            match TlsConnector::connect(self, io, peer).await {
-                Ok(stream) => Ok(Box::new(stream) as Box<dyn TlsConnection>),
-                Err(err) => Err(err.into()),
+            let mut connected = io.0.connected();
+            let stream = TlsConnector::connect(self, io, peer)
+                .await
+                .map_err(Into::into)?;
+
+            if let Some(alpn) = C::negotiated_alpn(&stream) {
+                if !peer.alpn.iter().any(|protocol| protocol == alpn) {
+                    return Err(
+                        "TLS connector negotiated an ALPN protocol the client cannot \
+                                use on this connection"
+                            .into(),
+                    );
+                }
+                if AlpnProtocol::HTTP2 == *alpn {
+                    connected = connected.negotiated_h2();
+                }
             }
+
+            Ok(Box::new(ExternalConn::<C> { stream, connected }) as Box<dyn AsyncConnWithInfo>)
         })
     }
 }
 
-impl dyn DynTlsConnector {
-    /// Runs the handshake over `io` and checks the negotiated protocol against `peer`.
-    pub(crate) async fn handshake<T>(
-        &self,
-        io: T,
-        peer: TlsPeer,
-    ) -> Result<ExternalStream, BoxError>
-    where
-        T: AsyncRead + AsyncWrite + Connection + Send + Sync + Unpin + 'static,
-    {
-        let connected = io.connected();
-        let h2_allowed = peer.alpn.contains(&AlpnProtocol::HTTP2);
-        let stream = self.connect(TlsIo(Box::new(io)), peer).await?;
+// ===== impl ExternalConn =====
 
-        let connected = match stream.negotiated_alpn() {
-            Some(alpn) if AlpnProtocol::HTTP2.eq(alpn) => {
-                if !h2_allowed {
-                    return Err("TLS connector negotiated `h2` on a connection that cannot \
-                                use HTTP/2"
-                        .into());
-                }
-                connected.negotiated_h2()
-            }
-            _ => connected,
-        };
-
-        Ok(ExternalStream { stream, connected })
-    }
-}
-
-// ===== impl ExternalStream =====
-
-impl ExternalStream {
-    pub(crate) fn info(&self) -> TlsInfo {
-        let chain = self.stream.peer_certificate_chain();
-        TlsInfo {
-            peer_certificate: chain
-                .as_ref()
-                .and_then(|chain| chain.first().cloned().map(Bytes::from)),
-            peer_certificate_chain: chain.map(|chain| chain.into_iter().map(Bytes::from).collect()),
-        }
-    }
-}
-
-impl Connection for ExternalStream {
+impl<C: TlsConnector> Connection for ExternalConn<C> {
     #[inline]
     fn connected(&self) -> Connected {
         self.connected.clone()
     }
 }
 
-impl AsyncRead for ExternalStream {
+impl<C: TlsConnector> TlsInfoFactory for ExternalConn<C> {
+    fn tls_info(&self) -> Option<TlsInfo> {
+        let chain: Vec<Bytes> = C::peer_certificate_chain(&self.stream)?
+            .into_iter()
+            .map(Bytes::from)
+            .collect();
+        Some(TlsInfo {
+            peer_certificate: chain.first().cloned(),
+            peer_certificate_chain: Some(chain),
+        })
+    }
+}
+
+impl<C: TlsConnector> AsyncRead for ExternalConn<C> {
     #[inline]
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -263,7 +230,7 @@ impl AsyncRead for ExternalStream {
     }
 }
 
-impl AsyncWrite for ExternalStream {
+impl<C: TlsConnector> AsyncWrite for ExternalConn<C> {
     #[inline]
     fn poll_write(
         mut self: Pin<&mut Self>,
