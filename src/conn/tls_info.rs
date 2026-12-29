@@ -1,7 +1,7 @@
-use bytes::Bytes;
-use tokio_btls::SslStream;
-
-use crate::tls::{TlsInfo, conn::MaybeHttpsStream};
+use crate::tls::{
+    TlsInfo,
+    conn::{MaybeHttpsStream, TlsStream},
+};
 
 /// A trait for extracting TLS information from a connection.
 pub trait TlsInfoFactory {
@@ -11,28 +11,11 @@ pub trait TlsInfoFactory {
     }
 }
 
-fn extract_tls_info<S>(ssl_stream: &SslStream<S>) -> TlsInfo {
-    let ssl = ssl_stream.ssl();
-    TlsInfo {
-        peer_certificate: ssl
-            .peer_certificate()
-            .and_then(|cert| cert.to_der().ok())
-            .map(Bytes::from),
-        peer_certificate_chain: ssl.peer_cert_chain().map(|chain| {
-            chain
-                .iter()
-                .filter_map(|cert| cert.to_der().ok())
-                .map(Bytes::from)
-                .collect()
-        }),
-    }
-}
-
-// Generic impl: any SslStream can provide TLS info.
-impl<T> TlsInfoFactory for SslStream<T> {
+// Generic impl: any TlsStream can provide TLS info.
+impl<T> TlsInfoFactory for TlsStream<T> {
     #[inline]
     fn tls_info(&self) -> Option<TlsInfo> {
-        Some(extract_tls_info(self))
+        Some(self.peer_info())
     }
 }
 

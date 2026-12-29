@@ -44,17 +44,11 @@ impl SslConnectorBuilderExt for SslConnectorBuilder {
 
     fn set_cert_store(mut self, store: Option<&CertStore>) -> crate::Result<SslConnectorBuilder> {
         if let Some(store) = store {
-            self.set_cert_store_ref(&store.0)
+            self.set_cert_store_ref(&store.store)
         } else {
             #[cfg(feature = "webpki-roots")]
             {
-                static LOAD_CERTS: std::sync::LazyLock<CertStore> =
-                    std::sync::LazyLock::new(|| {
-                        CertStore::from_der_certs(webpki_root_certs::TLS_SERVER_ROOT_CERTS)
-                            .expect("Failed to load webpki root certificates")
-                    });
-
-                self.set_cert_store_ref(&LOAD_CERTS.0);
+                self.set_cert_store_ref(&bundled_cert_store().store);
             }
 
             #[cfg(not(feature = "webpki-roots"))]
@@ -88,4 +82,13 @@ impl SslConnectorBuilderExt for SslConnectorBuilder {
 
         Ok(self)
     }
+}
+
+#[cfg(feature = "webpki-roots")]
+pub(super) fn bundled_cert_store() -> &'static CertStore {
+    static ROOTS: std::sync::LazyLock<CertStore> = std::sync::LazyLock::new(|| {
+        CertStore::from_der_certs(webpki_root_certs::TLS_SERVER_ROOT_CERTS)
+            .expect("Failed to load webpki root certificates")
+    });
+    &ROOTS
 }

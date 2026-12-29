@@ -40,6 +40,40 @@ impl TlsInfo {
     }
 }
 
+/// The TLS library a client connects with.
+///
+/// Set it with [`ClientBuilder::tls_backend`](crate::ClientBuilder::tls_backend).
+#[derive(Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsBackend {
+    /// BoringSSL, which supports every setting in [`TlsOptions`].
+    #[default]
+    BoringSsl,
+
+    /// OpenSSL 3 or later, from the system unless `openssl-sys` is configured otherwise.
+    ///
+    /// Building the client, or connecting with request-level [`TlsOptions`], fails if a setting
+    /// has no OpenSSL equivalent. The supported settings are ALPN, TLS versions, session tickets,
+    /// session resumption via client-level [`TlsOptions::pre_shared_key`],
+    /// OCSP stapling and these lists, which use OpenSSL's own syntax:
+    ///
+    /// - [`TlsOptions::cipher_list`], which also accepts IANA names. Unknown entries are errors.
+    /// - [`TlsOptions::curves_list`]. OpenSSL 3.5 can also select key shares here, as in
+    ///   `*X25519MLKEM768:*X25519:P-256`.
+    /// - [`TlsOptions::sigalgs_list`].
+    ///
+    /// An empty [`TlsOptions::certificate_compressors`] list disables certificate compression.
+    /// Custom compressors are unsupported. Request-level TLS overrides create a new context
+    /// per connection and cannot enable session resumption.
+    ///
+    /// Settings left unset use OpenSSL's defaults, including those in the system `openssl.cnf`.
+    /// OpenSSL omits algorithms below its security level from the handshake; put
+    /// `@SECLEVEL=<n>` in the cipher list to change the level.
+    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "openssl", target_os = "linux"))))]
+    OpenSsl,
+}
+
 /// A TLS protocol version.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub struct TlsVersion(btls::ssl::SslVersion);

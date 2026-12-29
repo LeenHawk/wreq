@@ -22,11 +22,28 @@ use crate::{conn::descriptor::ConnectionId, sync::Mutex, tls::TlsVersion};
 
 /// An opaque key identifying a TLS session cache entry.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Key(pub(super) ConnectionId);
+pub struct Key(pub(super) ConnectionId, pub(super) Scope);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum Scope {
+    BoringSsl,
+    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    OpenSsl(super::conn::openssl::ContextId),
+}
 
 /// A TLS session that can be stored and retrieved from a session cache.
 #[derive(Clone)]
-pub struct TlsSession(pub(super) SslSession);
+pub struct TlsSession(pub(super) Session);
+
+#[derive(Clone)]
+pub(super) enum Session {
+    BoringSsl(SslSession),
+    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    OpenSsl {
+        session: openssl::ssl::SslSession,
+        key: Key,
+    },
+}
 
 /// A trait for cache storing and retrieving TLS sessions.
 ///
@@ -77,13 +94,21 @@ impl TlsSession {
     /// Returns the TLS session ID.
     #[inline]
     pub fn id(&self) -> &[u8] {
-        self.0.id()
+        match &self.0 {
+            Session::BoringSsl(session) => session.id(),
+            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            Session::OpenSsl { session, .. } => session.id(),
+        }
     }
 
     /// Returns the time at which the session was established, in seconds since the Unix epoch.
     #[inline]
     pub fn time(&self) -> u64 {
-        self.0.time()
+        match &self.0 {
+            Session::BoringSsl(session) => session.time(),
+            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            Session::OpenSsl { session, .. } => session.time() as u64,
+        }
     }
 
     /// Returns the sessions timeout, in seconds.
@@ -91,13 +116,30 @@ impl TlsSession {
     /// A session older than this time should not be used for session resumption.
     #[inline]
     pub fn timeout(&self) -> u32 {
-        self.0.timeout()
+        match &self.0 {
+            Session::BoringSsl(session) => session.timeout(),
+            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            Session::OpenSsl { session, .. } => session.timeout() as u32,
+        }
     }
 
     /// Returns the TLS protocol version negotiated for this session.
     #[inline]
     pub fn protocol_version(&self) -> TlsVersion {
-        let version = self.0.protocol_version();
+        let version = match &self.0 {
+            Session::BoringSsl(session) => session.protocol_version(),
+            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            Session::OpenSsl { session, .. } => {
+                use openssl::ssl::SslVersion as Version;
+                return match session.protocol_version() {
+                    Version::TLS1 => TlsVersion::TLS_1_0,
+                    Version::TLS1_1 => TlsVersion::TLS_1_1,
+                    Version::TLS1_2 => TlsVersion::TLS_1_2,
+                    Version::TLS1_3 => TlsVersion::TLS_1_3,
+                    _ => unreachable!("unexpected OpenSSL session version"),
+                };
+            }
+        };
         if version == SslVersion::SSL3 {
             // SSLv3 (SSL 3.0) is obsolete and insecure, and is not supported by btls.
             // This branch should never be reached in normal operation. If it is,
@@ -115,21 +157,21 @@ impl Eq for TlsSession {}
 impl PartialEq for TlsSession {
     #[inline]
     fn eq(&self, other: &TlsSession) -> bool {
-        self.0.id() == other.0.id()
+        self.id() == other.id()
     }
 }
 
 impl Hash for TlsSession {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.id().hash(state);
+        self.id().hash(state);
     }
 }
 
 impl Borrow<[u8]> for TlsSession {
     #[inline]
     fn borrow(&self) -> &[u8] {
-        self.0.id()
+        self.id()
     }
 }
 

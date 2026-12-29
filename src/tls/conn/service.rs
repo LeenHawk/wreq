@@ -7,10 +7,9 @@ use std::{
 
 use http::{Uri, uri::Scheme};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_btls::SslStream;
 use tower::{BoxError, Service};
 
-use super::{EstablishedConn, HttpsConnector, MaybeHttpsStream};
+use super::{EstablishedConn, HttpsConnector, MaybeHttpsStream, TlsHandshake};
 use crate::{
     conn::{Connection, descriptor::ConnectionDescriptor},
     ext::UriExt,
@@ -18,13 +17,11 @@ use crate::{
 
 type BoxFuture<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 
-async fn perform_handshake<T>(ssl: btls::ssl::Ssl, conn: T) -> Result<MaybeHttpsStream<T>, BoxError>
+async fn perform_handshake<T>(ssl: TlsHandshake, conn: T) -> Result<MaybeHttpsStream<T>, BoxError>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut stream = SslStream::new(ssl, conn)?;
-    Pin::new(&mut stream).connect().await?;
-    Ok(MaybeHttpsStream::Https(stream))
+    ssl.connect(conn).await.map(MaybeHttpsStream::Https)
 }
 
 impl<T, S> Service<Uri> for HttpsConnector<S>

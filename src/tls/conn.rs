@@ -1,9 +1,12 @@
-//! SSL support via BoringSSL.
+//! TLS client connections via BoringSSL or, optionally, OpenSSL.
 
 #[macro_use]
 mod macros;
 mod ext;
+#[cfg(all(feature = "openssl", target_os = "linux"))]
+pub(super) mod openssl;
 mod service;
+mod stream;
 
 use std::{
     borrow::Cow,
@@ -19,19 +22,21 @@ use btls::{
     ex_data::Index,
     ssl::{Ssl, SslConnector, SslMethod, SslOptions, SslSessionCacheMode},
 };
+use bytes::Bytes;
 use ext::SslConnectorBuilderExt;
 use http::{Uri, Version};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_btls::SslStream;
 use tower::{BoxError, Service};
 
+use self::stream::TlsHandshake;
+pub use self::stream::TlsStream;
 use crate::{
     Error,
     conn::{Connected, Connection, descriptor::ConnectionDescriptor},
     tls::{
-        AlpnProtocol, AlpsProtocol, KeyShare, TlsOptions, TlsVersion,
+        AlpnProtocol, AlpsProtocol, KeyShare, TlsBackend, TlsOptions, TlsVersion,
         keylog::KeyLog,
-        session::{Key, LruTlsSessionCache, TlsSession, TlsSessionCache},
+        session::{Key, LruTlsSessionCache, Scope, Session, TlsSession, TlsSessionCache},
         trust::{CertStore, Identity},
     },
 };
@@ -44,6 +49,7 @@ fn key_index() -> Result<Index<Ssl, Key>, ErrorStack> {
 /// Settings for [`TlsConnector`]
 #[derive(Clone)]
 pub struct HandshakeSettings {
+    verify: bool,
     no_ticket: bool,
     enable_ech_grease: bool,
     verify_hostname: bool,
@@ -55,7 +61,7 @@ pub struct HandshakeSettings {
     random_aes_hw_override: bool,
 }
 
-/// A Connector using BoringSSL to support `http` and `https` schemes.
+/// A Connector using TLS to support `http` and `https` schemes.
 #[derive(Clone)]
 pub struct HttpsConnector<T> {
     http: T,
@@ -64,6 +70,7 @@ pub struct HttpsConnector<T> {
 
 /// A builder for creating a `TlsConnector`.
 pub struct TlsConnectorBuilder {
+    backend: TlsBackend,
     alpn_protocol: Option<AlpnProtocol>,
     max_version: Option<TlsVersion>,
     min_version: Option<TlsVersion>,
@@ -76,10 +83,18 @@ pub struct TlsConnectorBuilder {
     session_cache: Arc<dyn TlsSessionCache>,
 }
 
-/// A layer which wraps services in an `SslConnector`.
+/// The TLS library context sessions are created from.
+#[derive(Clone)]
+enum Backend {
+    BoringSsl(SslConnector),
+    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    OpenSsl(openssl::OpenSslConnector),
+}
+
+/// A layer which wraps services in a TLS session.
 #[derive(Clone)]
 pub struct TlsConnector {
-    ssl: SslConnector,
+    backend: Backend,
     cache: Option<Arc<dyn TlsSessionCache>>,
     settings: HandshakeSettings,
 }
@@ -113,6 +128,7 @@ impl TlsConnector {
     /// Creates a new [`TlsConnectorBuilder`] with the given configuration.
     pub fn builder() -> TlsConnectorBuilder {
         TlsConnectorBuilder {
+            backend: TlsBackend::default(),
             alpn_protocol: None,
             min_version: None,
             max_version: None,
@@ -126,16 +142,68 @@ impl TlsConnector {
         }
     }
 
-    fn setup_ssl(&self, uri: Uri) -> Result<Ssl, BoxError> {
-        let cfg = self.ssl.configure()?;
+    fn setup_ssl(&self, uri: Uri) -> Result<TlsHandshake, BoxError> {
         let host = uri.host().ok_or("URI missing host")?;
         let host = Self::normalize_host(host);
-        let ssl = cfg.into_ssl(host)?;
-        Ok(ssl)
+        // Proxy hops keep hostname verification whenever peer verification is enabled.
+        let verify_hostname = self.settings.verify;
+        match &self.backend {
+            Backend::BoringSsl(ssl) => {
+                let mut cfg = ssl.configure()?;
+                cfg.set_verify_hostname(verify_hostname);
+                Ok(TlsHandshake::BoringSsl(cfg.into_ssl(host)?))
+            }
+            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            Backend::OpenSsl(ssl) => ssl
+                .session(host, true, verify_hostname, None)
+                .map(TlsHandshake::OpenSsl),
+        }
     }
 
-    fn setup_ssl2(&self, descriptor: ConnectionDescriptor) -> Result<Ssl, BoxError> {
-        let mut cfg = self.ssl.configure()?;
+    fn setup_ssl2(&self, descriptor: ConnectionDescriptor) -> Result<TlsHandshake, BoxError> {
+        match &self.backend {
+            Backend::BoringSsl(ssl) => self
+                .setup_boringssl(ssl, descriptor)
+                .map(TlsHandshake::BoringSsl),
+            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            Backend::OpenSsl(ssl) => {
+                let host = descriptor.uri().host().ok_or("URI missing host")?;
+                let mut session = ssl.session(
+                    Self::normalize_host(host),
+                    self.settings.tls_sni,
+                    self.settings.verify_hostname,
+                    self.alpn_protos(descriptor.version()).as_deref(),
+                )?;
+                ssl.resume(&mut session, &descriptor)?;
+                Ok(TlsHandshake::OpenSsl(session))
+            }
+        }
+    }
+
+    /// Returns the encoded ALPN protocols to offer; a request version overrides the configuration.
+    fn alpn_protos(&self, version: Option<Version>) -> Option<Bytes> {
+        match version {
+            Some(Version::HTTP_11 | Version::HTTP_10 | Version::HTTP_09) => {
+                Some(AlpnProtocol::HTTP1.encode())
+            }
+            Some(Version::HTTP_2) => Some(AlpnProtocol::HTTP2.encode()),
+            Some(Version::HTTP_3) => Some(AlpnProtocol::HTTP3.encode()),
+            // For unknown versions, we don't set any ALPN protocols.
+            Some(_) => None,
+            None => self
+                .settings
+                .alpn_protocols
+                .as_deref()
+                .map(AlpnProtocol::encode_sequence),
+        }
+    }
+
+    fn setup_boringssl(
+        &self,
+        ssl: &SslConnector,
+        descriptor: ConnectionDescriptor,
+    ) -> Result<Ssl, BoxError> {
+        let mut cfg = ssl.configure()?;
 
         // Use server name indication
         cfg.set_use_server_name_indication(self.settings.tls_sni);
@@ -153,27 +221,8 @@ impl TlsConnector {
         }
 
         // Set ALPN protocols
-        if let Some(version) = descriptor.version() {
-            match version {
-                Version::HTTP_11 | Version::HTTP_10 | Version::HTTP_09 => {
-                    cfg.set_alpn_protos(&AlpnProtocol::HTTP1.encode())?;
-                }
-                Version::HTTP_2 => {
-                    cfg.set_alpn_protos(&AlpnProtocol::HTTP2.encode())?;
-                }
-                Version::HTTP_3 => {
-                    cfg.set_alpn_protos(&AlpnProtocol::HTTP3.encode())?;
-                }
-                _ => {
-                    // For unknown versions, we don't set any ALPN protocols.
-                }
-            }
-        } else {
-            // Default use the connector configuration.
-            if let Some(ref alpn_values) = self.settings.alpn_protocols {
-                let encoded = AlpnProtocol::encode_sequence(alpn_values.as_ref());
-                cfg.set_alpn_protos(&encoded)?;
-            }
+        if let Some(protocols) = self.alpn_protos(descriptor.version()) {
+            cfg.set_alpn_protos(&protocols)?;
         }
 
         // Set ALPS protos
@@ -198,13 +247,13 @@ impl TlsConnector {
         let host = Self::normalize_host(host);
 
         if let Some(ref cache) = self.cache {
-            let key = Key(descriptor.id());
+            let key = Key(descriptor.id(), Scope::BoringSsl);
 
             // If the session cache is enabled, we try to retrieve the session
             // associated with the key. If it exists, we set it in the SSL configuration.
-            if let Some(session) = cache.pop(&key) {
+            if let Some(TlsSession(Session::BoringSsl(session))) = cache.pop(&key) {
                 #[allow(unsafe_code)]
-                unsafe { cfg.set_session(&session.0) }?;
+                unsafe { cfg.set_session(&session) }?;
 
                 if self.settings.no_ticket {
                     cfg.set_options(SslOptions::NO_TICKET);
@@ -234,6 +283,13 @@ impl TlsConnector {
 // ====== impl TlsConnectorBuilder =====
 
 impl TlsConnectorBuilder {
+    /// Sets the TLS library to use.
+    #[inline]
+    pub fn backend(mut self, backend: TlsBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
     /// Sets the alpn protocol to be used.
     #[inline]
     pub fn alpn_protocol(mut self, protocol: Option<AlpnProtocol>) -> Self {
@@ -315,6 +371,18 @@ impl TlsConnectorBuilder {
         self
     }
 
+    pub(crate) fn build_for_request(&self, opts: &TlsOptions) -> crate::Result<TlsConnector> {
+        // Request overrides create a fresh SSL_CTX for every connection. Its tickets
+        // could never be reused and would accumulate in the client's session store.
+        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        if self.backend == TlsBackend::OpenSsl && opts.pre_shared_key {
+            return Err(Error::builder(
+                "OpenSSL pre_shared_key requires client-level TLS options",
+            ));
+        }
+        self.build(Cow::Borrowed(opts))
+    }
+
     /// Build the `TlsConnector` with the provided configuration.
     pub fn build<'a, T>(&self, opts: T) -> crate::Result<TlsConnector>
     where
@@ -329,6 +397,31 @@ impl TlsConnectorBuilder {
             .alpn_protocol
             .map(|proto| Cow::Owned(vec![proto]))
             .or_else(|| opts.alpn_protocols.clone());
+
+        // Create the handshake settings with the default session cache capacity.
+        let settings = HandshakeSettings {
+            tls_sni: self.tls_sni,
+            verify: self.cert_verification,
+            verify_hostname: self.cert_verification && self.verify_hostname,
+            no_ticket: opts.psk_skip_session_ticket,
+            alpn_protocols,
+            alps_protocols: opts.alps_protocols.clone(),
+            alps_use_new_codepoint: opts.alps_use_new_codepoint,
+            enable_ech_grease: opts.enable_ech_grease,
+            key_shares: opts.key_shares.clone(),
+            random_aes_hw_override: opts.random_aes_hw_override,
+        };
+
+        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        if self.backend == TlsBackend::OpenSsl {
+            let ssl =
+                openssl::OpenSslConnector::new(self, &opts, min_tls_version, max_tls_version)?;
+            return Ok(TlsConnector {
+                backend: Backend::OpenSsl(ssl),
+                cache: None,
+                settings,
+            });
+        }
 
         // Create the SslConnector with the provided options
         let mut connector = SslConnector::bare_builder(SslMethod::tls())
@@ -434,19 +527,6 @@ impl TlsConnectorBuilder {
             });
         }
 
-        // Create the handshake settings with the default session cache capacity.
-        let settings = HandshakeSettings {
-            tls_sni: self.tls_sni,
-            verify_hostname: self.verify_hostname,
-            no_ticket: opts.psk_skip_session_ticket,
-            alpn_protocols,
-            alps_protocols: opts.alps_protocols.clone(),
-            alps_use_new_codepoint: opts.alps_use_new_codepoint,
-            enable_ech_grease: opts.enable_ech_grease,
-            key_shares: opts.key_shares.clone(),
-            random_aes_hw_override: opts.random_aes_hw_override,
-        };
-
         // If the session cache is disabled, we don't need to set up any callbacks.
         let cache = opts.pre_shared_key.then(|| {
             let session_cache = self.session_cache.clone();
@@ -456,7 +536,7 @@ impl TlsConnectorBuilder {
                 let cache = session_cache.clone();
                 move |ssl, session| {
                     if let Ok(Some(key)) = key_index().map(|idx| ssl.ex_data(idx)) {
-                        cache.put(key.clone(), TlsSession(session));
+                        cache.put(key.clone(), TlsSession(Session::BoringSsl(session)));
                     }
                 }
             });
@@ -465,7 +545,7 @@ impl TlsConnectorBuilder {
         });
 
         Ok(TlsConnector {
-            ssl: connector.build(),
+            backend: Backend::BoringSsl(connector.build()),
             cache,
             settings,
         })
@@ -477,7 +557,7 @@ pub enum MaybeHttpsStream<T> {
     /// A raw HTTP stream.
     Http(T),
     /// An SSL-wrapped HTTP stream.
-    Https(SslStream<T>),
+    Https(TlsStream<T>),
 }
 
 /// A connection that has been established with a TLS handshake.

@@ -75,7 +75,7 @@ use crate::{
     retry,
     rt::{Executor, Timer},
     tls::{
-        AlpnProtocol, TlsOptions, TlsVersion,
+        AlpnProtocol, TlsBackend, TlsOptions, TlsVersion,
         keylog::KeyLog,
         session::{IntoTlsSessionCache, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -211,6 +211,7 @@ struct Config {
     https_only: bool,
     layers: Vec<BoxedClientServiceLayer>,
     connector_layers: Vec<BoxedConnectorLayer>,
+    tls_backend: TlsBackend,
     tls_sni: bool,
     tls_info: bool,
     tls_keylog: Option<KeyLog>,
@@ -300,6 +301,7 @@ impl Client {
                 http2_options: None,
                 layers: Vec::new(),
                 connector_layers: Vec::new(),
+                tls_backend: TlsBackend::default(),
                 tls_sni: true,
                 tls_info: false,
                 tls_keylog: None,
@@ -516,6 +518,7 @@ impl ClientBuilder {
                         HttpVersionPref::Http2 => Some(AlpnProtocol::HTTP2),
                         _ => None,
                     })
+                    .backend(config.tls_backend)
                     .keylog(config.tls_keylog)
                     .cert_store(config.tls_cert_store)
                     .identity(config.tls_identity)
@@ -1385,6 +1388,16 @@ impl ClientBuilder {
     }
 
     // TLS options
+
+    /// Sets the TLS library this client connects with. Defaults to BoringSSL.
+    ///
+    /// The choice covers every connection of the client, including those to HTTPS proxies, and
+    /// cannot be changed per request.
+    #[inline]
+    pub fn tls_backend(mut self, backend: TlsBackend) -> ClientBuilder {
+        self.config.tls_backend = backend;
+        self
+    }
 
     /// Sets the identity to be used for client certificate authentication.
     #[inline]

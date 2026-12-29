@@ -26,7 +26,6 @@ use net::TcpConnector;
 use pin_project_lite::pin_project;
 use tls_info::TlsInfoFactory;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_btls::SslStream;
 use tower::{
     BoxError,
     util::{BoxCloneSyncService, BoxCloneSyncServiceLayer},
@@ -35,7 +34,7 @@ use tower::{
 use crate::{
     dns::DynResolver,
     proxy::matcher::Intercept,
-    tls::{AlpnProtocol, TlsInfo},
+    tls::{AlpnProtocol, TlsInfo, conn::TlsStream},
 };
 
 /// HTTP connector with dynamic DNS resolver.
@@ -87,14 +86,14 @@ pin_project! {
 }
 
 pin_project! {
-    /// A wrapper around `SslStream` that adapts it for use as a generic async connection.
+    /// A wrapper around `TlsStream` that adapts it for use as a generic async connection.
     ///
     /// This type enables unified handling of plain TCP and TLS-encrypted streams by providing
     /// implementations of `Connection`, `Read`, `Write`, and `TlsInfoFactory`.
     /// It is mainly used internally to abstract over different connection types.
     pub struct TlsConn<T> {
         #[pin]
-        stream: SslStream<T>,
+        stream: TlsStream<T>,
     }
 }
 
@@ -234,7 +233,6 @@ where
         let connected = self.stream.get_ref().connected();
         if self
             .stream
-            .ssl()
             .selected_alpn_protocol()
             .is_some_and(|alpn| AlpnProtocol::HTTP2.eq(alpn))
         {
@@ -293,7 +291,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsConn<T> {
 
 impl<T> TlsInfoFactory for TlsConn<T>
 where
-    SslStream<T>: TlsInfoFactory,
+    TlsStream<T>: TlsInfoFactory,
 {
     #[inline]
     fn tls_info(&self) -> Option<TlsInfo> {

@@ -362,6 +362,9 @@ pub mod http2 {
 pub use http::{Method, StatusCode, Uri, Version};
 #[cfg(unix)]
 use libc as _;
+// A direct dependency so that `build.rs` learns how OpenSSL is linked.
+#[cfg(all(feature = "openssl", target_os = "linux"))]
+use openssl_sys as _;
 
 fn _assert_impls() {
     fn assert_send<T: Send>() {}

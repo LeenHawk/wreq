@@ -5,6 +5,8 @@
 //! supports both system and custom trust stores.
 
 mod identity;
+#[cfg(all(feature = "openssl", target_os = "linux"))]
+mod openssl;
 mod parse;
 mod store;
 

@@ -1,8 +1,11 @@
 use std::{net::IpAddr, sync::Arc};
 
-use btls::x509::{
-    store::{X509Store, X509StoreBuilder},
-    verify::X509CheckFlags,
+use btls::{
+    error::ErrorStack,
+    x509::{
+        store::{X509Store, X509StoreBuilder},
+        verify::X509CheckFlags,
+    },
 };
 
 use super::{
@@ -11,9 +14,74 @@ use super::{
 };
 use crate::{Error, Result};
 
+/// Builds the BoringSSL store and records its inputs for the OpenSSL backend.
+pub(super) struct RootsBuilder {
+    store: X509StoreBuilder,
+    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    roots: super::openssl::Roots,
+}
+
+impl RootsBuilder {
+    pub(super) fn new() -> std::result::Result<Self, ErrorStack> {
+        Ok(RootsBuilder {
+            store: X509StoreBuilder::new()?,
+            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            roots: Default::default(),
+        })
+    }
+
+    pub(super) fn add_cert(&mut self, cert: Certificate) -> std::result::Result<(), ErrorStack> {
+        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        let der = cert.0.to_der()?;
+        self.store.add_cert(cert.0)?;
+        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        self.roots.der.push(der);
+        Ok(())
+    }
+
+    fn set_default_paths(&mut self) -> std::result::Result<(), ErrorStack> {
+        self.store.set_default_paths()?;
+        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        {
+            self.roots.default_paths = true;
+        }
+        Ok(())
+    }
+
+    fn verify_host(&mut self, host: &str) -> std::result::Result<(), ErrorStack> {
+        let param = self.store.verify_param_mut();
+        param.set_hostflags(X509CheckFlags::NEVER_CHECK_SUBJECT);
+        match host.parse::<IpAddr>() {
+            Ok(ip) => {
+                param.set_ip(ip)?;
+                #[cfg(all(feature = "openssl", target_os = "linux"))]
+                {
+                    self.roots.verify_ip = Some(ip);
+                }
+            }
+            Err(_) => {
+                param.set_host(host)?;
+                #[cfg(all(feature = "openssl", target_os = "linux"))]
+                {
+                    self.roots.verify_host = Some(host.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn build(self) -> CertStore {
+        CertStore {
+            store: Arc::new(self.store.build()),
+            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            roots: Arc::new(self.roots),
+        }
+    }
+}
+
 /// A builder for constructing a [`CertStore`].
 pub struct CertStoreBuilder {
-    builder: Result<X509StoreBuilder>,
+    builder: Result<RootsBuilder>,
 }
 
 impl CertStoreBuilder {
@@ -26,7 +94,7 @@ impl CertStoreBuilder {
             let input = cert.into();
             let result = input
                 .with_parser(parser)
-                .and_then(|cert| builder.add_cert(cert.0).map_err(Error::tls));
+                .and_then(|cert| builder.add_cert(cert).map_err(Error::tls));
 
             if let Err(err) = result {
                 self.builder = Err(err);
@@ -132,17 +200,10 @@ impl CertStoreBuilder {
     where
         H: AsRef<str>,
     {
-        if let Ok(ref mut builder) = self.builder {
-            let host = host.as_ref();
-            let param = builder.verify_param_mut();
-            param.set_hostflags(X509CheckFlags::NEVER_CHECK_SUBJECT);
-            let result = match host.parse::<IpAddr>() {
-                Ok(ip) => param.set_ip(ip),
-                Err(_) => param.set_host(host),
-            };
-            if let Err(err) = result {
-                self.builder = Err(Error::tls(err));
-            }
+        if let Ok(ref mut builder) = self.builder
+            && let Err(err) = builder.verify_host(host.as_ref())
+        {
+            self.builder = Err(Error::tls(err));
         }
         self
     }
@@ -153,10 +214,7 @@ impl CertStoreBuilder {
     /// containing all the added certificates.
     #[inline]
     pub fn build(self) -> Result<CertStore> {
-        self.builder
-            .map(X509StoreBuilder::build)
-            .map(Arc::new)
-            .map(CertStore)
+        self.builder.map(RootsBuilder::build)
     }
 }
 
@@ -174,14 +232,18 @@ impl CertStoreBuilder {
 /// [`Rc`]: std::rc::Rc
 /// [`Arc`]: std::sync::Arc
 #[derive(Clone)]
-pub struct CertStore(pub(in crate::tls) Arc<X509Store>);
+pub struct CertStore {
+    pub(in crate::tls) store: Arc<X509Store>,
+    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    pub(in crate::tls) roots: Arc<super::openssl::Roots>,
+}
 
 impl CertStore {
     /// Creates a new [`CertStoreBuilder`].
     #[inline]
     pub fn builder() -> CertStoreBuilder {
         CertStoreBuilder {
-            builder: X509StoreBuilder::new().map_err(Error::builder),
+            builder: RootsBuilder::new().map_err(Error::builder),
         }
     }
 
@@ -193,8 +255,6 @@ impl CertStore {
         C::Item: Into<CertificateInput<'c>>,
     {
         parse_certs(certs, Certificate::from_der)
-            .map(Arc::new)
-            .map(CertStore)
     }
 
     /// Creates a new [`CertStore`] from a collection of PEM-encoded certificates.
@@ -205,8 +265,6 @@ impl CertStore {
         C::Item: Into<CertificateInput<'c>>,
     {
         parse_certs(certs, Certificate::from_pem)
-            .map(Arc::new)
-            .map(CertStore)
     }
 
     /// Creates a new [`CertStore`] from a PEM-encoded certificate stack.
@@ -216,7 +274,5 @@ impl CertStore {
         C: AsRef<[u8]>,
     {
         parse_certs_with_stack(certs, Certificate::stack_from_pem)
-            .map(Arc::new)
-            .map(CertStore)
     }
 }

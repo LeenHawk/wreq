@@ -6,7 +6,6 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use tokio_btls::SslStream;
 use tower::{
     BoxError, Layer, Service, ServiceBuilder, ServiceExt,
     util::{BoxCloneSyncService, Either, MapRequest, MapRequestLayer},
@@ -34,6 +33,7 @@ use crate::{
         TlsOptions,
         conn::{
             EstablishedConn, HttpsConnector, MaybeHttpsStream, TlsConnector, TlsConnectorBuilder,
+            TlsStream,
         },
     },
 };
@@ -259,7 +259,7 @@ impl TransportConnector {
         // Prefer TLS options from metadata, fallback to default
         let tls = descriptor
             .tls_options()
-            .map(|opts| self.builder.build(Cow::Borrowed(opts)))
+            .map(|opts| self.builder.build_for_request(opts))
             .transpose()?
             .unwrap_or_else(|| self.tls.clone());
 
@@ -270,7 +270,7 @@ impl TransportConnector {
     where
         IO: AsyncConnWithInfo,
         TlsConn<IO>: Connection,
-        SslStream<IO>: TlsInfoFactory,
+        TlsStream<IO>: TlsInfoFactory,
     {
         let conn = match io {
             MaybeHttpsStream::Http(stream) => Conn {
@@ -292,7 +292,7 @@ impl TransportConnector {
     where
         IO: AsyncConnWithInfo,
         TlsConn<IO>: Connection,
-        SslStream<IO>: TlsInfoFactory,
+        TlsStream<IO>: TlsInfoFactory,
         P: Into<Option<Intercept>>,
     {
         let conn = match io {
