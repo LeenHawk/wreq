@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use tokio_btls::SslStream;
 
-use crate::tls::{TlsInfo, conn::MaybeHttpsStream};
+use crate::tls::{ExternalStream, TlsInfo, conn::MaybeHttpsStream};
 
 /// A trait for extracting TLS information from a connection.
 pub trait TlsInfoFactory {
@@ -36,11 +36,19 @@ impl<T> TlsInfoFactory for SslStream<T> {
     }
 }
 
+impl TlsInfoFactory for ExternalStream {
+    #[inline]
+    fn tls_info(&self) -> Option<TlsInfo> {
+        Some(self.info())
+    }
+}
+
 // Generic impl: MaybeHttpsStream delegates to the inner stream.
 impl<T: TlsInfoFactory> TlsInfoFactory for MaybeHttpsStream<T> {
     fn tls_info(&self) -> Option<TlsInfo> {
         match self {
             MaybeHttpsStream::Https(tls) => tls.tls_info(),
+            MaybeHttpsStream::External(tls) => tls.tls_info(),
             MaybeHttpsStream::Http(_) => None,
         }
     }

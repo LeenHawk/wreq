@@ -14,6 +14,7 @@ use super::{EstablishedConn, HttpsConnector, MaybeHttpsStream};
 use crate::{
     conn::{Connection, descriptor::ConnectionDescriptor},
     ext::UriExt,
+    tls::TlsPeer,
 };
 
 type BoxFuture<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
@@ -55,6 +56,12 @@ where
                 return Ok(MaybeHttpsStream::Http(conn));
             }
 
+            if let Some(external) = &tls.external {
+                // The hop to an HTTPS proxy offers no ALPN.
+                let stream = external.handshake(conn, TlsPeer::new(uri, None)).await?;
+                return Ok(MaybeHttpsStream::External(stream));
+            }
+
             let ssl = tls.setup_ssl(uri)?;
             perform_handshake(ssl, conn).await
         };
@@ -92,6 +99,11 @@ where
                 return Ok(MaybeHttpsStream::Http(conn));
             }
 
+            if let Some(external) = &tls.external {
+                let stream = external.handshake(conn, tls.peer(&descriptor)).await?;
+                return Ok(MaybeHttpsStream::External(stream));
+            }
+
             let ssl = tls.setup_ssl2(descriptor)?;
             perform_handshake(ssl, conn).await
         };
@@ -106,7 +118,7 @@ where
     S::Error: Into<BoxError>,
     S::Future: Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Connection + Unpin + Debug + Sync + Send + 'static,
-    IO: AsyncRead + AsyncWrite + Unpin + Send + Sync + Debug + 'static,
+    IO: AsyncRead + AsyncWrite + Connection + Unpin + Send + Sync + Debug + 'static,
 {
     type Response = MaybeHttpsStream<IO>;
     type Error = BoxError;
@@ -123,6 +135,12 @@ where
             // Early return if it is not a tls scheme
             if conn.descriptor.uri().is_http() {
                 return Ok(MaybeHttpsStream::Http(conn.io));
+            }
+
+            if let Some(external) = &tls.external {
+                let peer = tls.peer(&conn.descriptor);
+                let stream = external.handshake(conn.io, peer).await?;
+                return Ok(MaybeHttpsStream::External(stream));
             }
 
             let ssl = tls.setup_ssl2(conn.descriptor)?;

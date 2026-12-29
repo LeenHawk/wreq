@@ -72,7 +72,7 @@ use crate::{
     retry,
     rt::{Executor, Timer},
     tls::{
-        AlpnProtocol, TlsOptions, TlsVersion,
+        AlpnProtocol, DynTlsConnector, TlsConnection, TlsConnector, TlsIo, TlsOptions, TlsVersion,
         keylog::KeyLog,
         session::{IntoTlsSessionCache, TlsSessionCache},
         trust::{CertStore, Identity},
@@ -220,6 +220,7 @@ struct Config {
     tls_max_version: Option<TlsVersion>,
     tls_session_cache: Option<Arc<dyn TlsSessionCache>>,
     tls_options: Option<TlsOptions>,
+    tls_connector: Option<Arc<dyn DynTlsConnector>>,
     http1_options: Option<Http1Options>,
     #[cfg(feature = "http2")]
     http2_options: Option<Http2Options>,
@@ -311,6 +312,7 @@ impl Client {
                 tls_max_version: None,
                 tls_session_cache: None,
                 tls_options: None,
+                tls_connector: None,
                 timer: Timer::default(),
                 executor: Executor::default(),
             },
@@ -469,6 +471,31 @@ impl ClientBuilder {
             return Err(err);
         }
 
+        // An external TLS connector owns the TLS configuration, so reject built-in settings
+        // that it would silently ignore.
+        if config.tls_connector.is_some() {
+            let conflict = [
+                ("tls_options", config.tls_options.is_some()),
+                ("tls_identity", config.tls_identity.is_some()),
+                ("tls_cert_store", config.tls_cert_store.is_some()),
+                ("tls_keylog", config.tls_keylog.is_some()),
+                ("tls_min_version", config.tls_min_version.is_some()),
+                ("tls_max_version", config.tls_max_version.is_some()),
+                ("tls_session_cache", config.tls_session_cache.is_some()),
+                ("tls_sni", !config.tls_sni),
+                ("tls_verify", !config.tls_verify),
+                ("tls_verify_hostname", !config.tls_verify_hostname),
+            ]
+            .into_iter()
+            .find_map(|(name, set)| set.then_some(name));
+
+            if let Some(name) = conflict {
+                return Err(Error::builder(format!(
+                    "`{name}` has no effect with `tls_connector`; configure the connector instead"
+                )));
+            }
+        }
+
         // Prepare proxies
         if config.auto_sys_proxy {
             config.proxies.push(ProxyMatcher::system());
@@ -516,6 +543,7 @@ impl ClientBuilder {
                     .verify(config.tls_verify)
                     .verify_hostname(config.tls_verify_hostname)
                     .session_store(config.tls_session_cache)
+                    .external(config.tls_connector.clone())
                 })
                 .with_http(|http| {
                     http.enforce_http(false);
@@ -557,7 +585,8 @@ impl ClientBuilder {
                 .build(config.tls_options, config.connector_layers)?;
 
             #[allow(unused_mut)]
-            let mut builder = HttpClient::builder(config.executor);
+            let mut builder = HttpClient::builder(config.executor)
+                .reject_tls_options(config.tls_connector.is_some());
 
             #[cfg(feature = "cookies")]
             {
@@ -1499,6 +1528,25 @@ impl ClientBuilder {
         T: Into<Option<TlsOptions>>,
     {
         self.config.tls_options = options.into();
+        self
+    }
+
+    /// Sets a TLS connector that performs every TLS handshake of the client instead of the
+    /// built-in BoringSSL backend.
+    ///
+    /// The connector owns the whole TLS configuration. Building the client fails if
+    /// [`tls_options`](Self::tls_options), [`emulation`](Self::emulation) with TLS options, or
+    /// any other `tls_*` setting except [`tls_info`](Self::tls_info) is also set, and a request
+    /// that carries its own TLS options fails.
+    ///
+    /// See [`TlsConnector`] for what the connector receives and must return.
+    pub fn tls_connector<C>(mut self, connector: C) -> ClientBuilder
+    where
+        C: TlsConnector<TlsIo> + Send + Sync + 'static,
+        C::Connection: TlsConnection,
+        C::Error: Into<BoxError>,
+    {
+        self.config.tls_connector = Some(Arc::new(connector));
         self
     }
 

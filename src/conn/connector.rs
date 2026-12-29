@@ -232,7 +232,10 @@ impl TransportConnector {
         // Disable Nagle's algorithm for TLS handshake
         //
         // https://www.openssl.org/docs/man1.1.1/man3/SSL_connect.html#NOTES
-        if https && !self.config.nodelay {
+        //
+        // An external TLS connector hides the socket, so Nagle could not be re-enabled
+        // afterwards; the configured value is kept for the handshake instead.
+        if https && !self.config.nodelay && !self.tls.is_external() {
             http.set_nodelay(true);
         }
 
@@ -283,6 +286,11 @@ impl TransportConnector {
                 tls_info: self.config.tls_info,
                 proxy: None,
             },
+            MaybeHttpsStream::External(stream) => Conn {
+                stream: self.config.verbose.wrap(stream),
+                tls_info: self.config.tls_info,
+                proxy: None,
+            },
         };
 
         Ok(conn)
@@ -298,6 +306,7 @@ impl TransportConnector {
         let conn = match io {
             MaybeHttpsStream::Http(stream) => self.config.verbose.wrap(stream),
             MaybeHttpsStream::Https(stream) => self.config.verbose.wrap(TlsConn { stream }),
+            MaybeHttpsStream::External(stream) => self.config.verbose.wrap(stream),
         };
 
         Ok(Conn {
@@ -328,8 +337,8 @@ impl TransportConnector {
 
         // Re-enable Nagle's algorithm if it was disabled earlier
         if_tokio_rt!(block:{
-            if is_https && !self.config.nodelay {
-                io.as_ref().set_nodelay(false)?;
+            if is_https && !self.config.nodelay && let Some(tcp) = io.get_ref() {
+                tcp.set_nodelay(false)?;
             }
         });
 
@@ -387,8 +396,8 @@ impl TransportConnector {
 
                         // Re-enable Nagle's algorithm if it was disabled earlier
                         if_tokio_rt!(block:{
-                            if is_https && !self.config.nodelay {
-                                io.as_ref().set_nodelay(false)?;
+                            if is_https && !self.config.nodelay && let Some(tcp) = io.get_ref() {
+                                tcp.set_nodelay(false)?;
                             }
                         });
 
@@ -427,8 +436,10 @@ impl TransportConnector {
 
                     // Re-enable Nagle's algorithm if it was disabled earlier
                     if_tokio_rt!(block:{
-                        if !self.config.nodelay {
-                            io.as_ref().as_ref().set_nodelay(false)?;
+                        if !self.config.nodelay
+                            && let Some(tcp) = io.get_ref().and_then(|io| io.get_ref())
+                        {
+                            tcp.set_nodelay(false)?;
                         }
                     });
 
