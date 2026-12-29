@@ -8,6 +8,9 @@ pub(super) mod openssl;
 mod service;
 mod stream;
 
+#[cfg(test)]
+mod scsv_tests;
+
 use std::{
     borrow::Cow,
     fmt::{self, Debug},
@@ -20,7 +23,7 @@ use std::{
 use btls::{
     error::ErrorStack,
     ex_data::Index,
-    ssl::{Ssl, SslConnector, SslMethod, SslOptions, SslSessionCacheMode},
+    ssl::{Ssl, SslConnector, SslMethod, SslMode, SslOptions, SslSessionCacheMode},
 };
 use bytes::Bytes;
 use ext::SslConnectorBuilderExt;
@@ -481,6 +484,10 @@ impl TlsConnectorBuilder {
             set_options,
             SslOptions::NO_RENEGOTIATION
         );
+
+        if opts.renegotiation && opts.renegotiation_scsv {
+            connector.set_mode(SslMode::SEND_RENEGOTIATION_SCSV);
+        }
 
         // Set TLS grease options
         set_option!(opts, grease_enabled, connector, set_grease_enabled);

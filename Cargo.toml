@@ -368,3 +368,8 @@ path = "examples/keylog.rs"
 [[example]]
 name = "unix_socket"
 path = "examples/unix_socket.rs"
+
+# Branch `gproxy` of the fork, for `renegotiation_scsv`. Dependents need the same patch.
+[patch.crates-io]
+btls = { git = "https://github.com/LeenHawk/btls", rev = "43624bd729aa4ecba9902603ad498df2e8a9a47d" }
+btls-sys = { git = "https://github.com/LeenHawk/btls", rev = "43624bd729aa4ecba9902603ad498df2e8a9a47d" }

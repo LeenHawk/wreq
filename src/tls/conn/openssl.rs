@@ -95,6 +95,7 @@ impl OpenSslConnector {
             record_size_limit,
             key_shares,
             renegotiation,
+            renegotiation_scsv,
             delegated_credentials,
             curves_list,
             sigalgs_list,
@@ -121,6 +122,7 @@ impl OpenSslConnector {
             ("record_size_limit", record_size_limit.is_some()),
             ("key_shares", key_shares.is_some()),
             ("renegotiation(false)", !renegotiation),
+            ("renegotiation_scsv", *renegotiation_scsv),
             ("delegated_credentials", delegated_credentials.is_some()),
             (
                 "certificate_compressors",

@@ -274,6 +274,12 @@ pub struct TlsOptions {
     /// **Default:** `true`
     pub renegotiation: bool,
 
+    /// Signals secure renegotiation with a cipher suite value instead of the empty
+    /// `renegotiation_info` extension in the first handshake (RFC 5746).
+    ///
+    /// **Default:** `false`
+    pub renegotiation_scsv: bool,
+
     /// Delegated Credentials ([RFC 9345](https://datatracker.ietf.org/doc/html/rfc9345)).
     ///
     /// Allows TLS 1.3 endpoints to use temporary delegated credentials
@@ -455,6 +461,13 @@ impl TlsOptionsBuilder {
         self
     }
 
+    /// Sets whether the first handshake signals secure renegotiation with a cipher suite value.
+    #[inline]
+    pub fn renegotiation_scsv(mut self, enabled: bool) -> Self {
+        self.config.renegotiation_scsv = enabled;
+        self
+    }
+
     /// Sets the delegated credentials.
     #[inline]
     pub fn delegated_credentials<T>(mut self, creds: T) -> Self
@@ -599,6 +612,7 @@ impl Default for TlsOptions {
             key_shares: None,
             psk_dhe_ke: true,
             renegotiation: true,
+            renegotiation_scsv: false,
             delegated_credentials: None,
             curves_list: None,
             cipher_list: None,
