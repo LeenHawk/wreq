@@ -27,7 +27,7 @@ pub struct Key(pub(super) ConnectionId, pub(super) Scope);
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Scope {
     BoringSsl,
-    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    #[cfg(feature = "openssl")]
     OpenSsl(super::conn::openssl::ContextId),
 }
 
@@ -38,7 +38,7 @@ pub struct TlsSession(pub(super) Session);
 #[derive(Clone)]
 pub(super) enum Session {
     BoringSsl(SslSession),
-    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    #[cfg(feature = "openssl")]
     OpenSsl {
         session: openssl::ssl::SslSession,
         key: Key,
@@ -96,7 +96,7 @@ impl TlsSession {
     pub fn id(&self) -> &[u8] {
         match &self.0 {
             Session::BoringSsl(session) => session.id(),
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             Session::OpenSsl { session, .. } => session.id(),
         }
     }
@@ -106,7 +106,7 @@ impl TlsSession {
     pub fn time(&self) -> u64 {
         match &self.0 {
             Session::BoringSsl(session) => session.time(),
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             Session::OpenSsl { session, .. } => session.time() as u64,
         }
     }
@@ -118,7 +118,7 @@ impl TlsSession {
     pub fn timeout(&self) -> u32 {
         match &self.0 {
             Session::BoringSsl(session) => session.timeout(),
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             Session::OpenSsl { session, .. } => session.timeout() as u32,
         }
     }
@@ -128,7 +128,7 @@ impl TlsSession {
     pub fn protocol_version(&self) -> TlsVersion {
         let version = match &self.0 {
             Session::BoringSsl(session) => session.protocol_version(),
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             Session::OpenSsl { session, .. } => {
                 use openssl::ssl::SslVersion as Version;
                 return match session.protocol_version() {

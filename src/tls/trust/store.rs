@@ -17,7 +17,7 @@ use crate::{Error, Result};
 /// Builds the BoringSSL store and records its inputs for the OpenSSL backend.
 pub(super) struct RootsBuilder {
     store: X509StoreBuilder,
-    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    #[cfg(feature = "openssl")]
     roots: super::openssl::Roots,
 }
 
@@ -25,23 +25,23 @@ impl RootsBuilder {
     pub(super) fn new() -> std::result::Result<Self, ErrorStack> {
         Ok(RootsBuilder {
             store: X509StoreBuilder::new()?,
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             roots: Default::default(),
         })
     }
 
     pub(super) fn add_cert(&mut self, cert: Certificate) -> std::result::Result<(), ErrorStack> {
-        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        #[cfg(feature = "openssl")]
         let der = cert.0.to_der()?;
         self.store.add_cert(cert.0)?;
-        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        #[cfg(feature = "openssl")]
         self.roots.der.push(der);
         Ok(())
     }
 
     fn set_default_paths(&mut self) -> std::result::Result<(), ErrorStack> {
         self.store.set_default_paths()?;
-        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        #[cfg(feature = "openssl")]
         {
             self.roots.default_paths = true;
         }
@@ -54,14 +54,14 @@ impl RootsBuilder {
         match host.parse::<IpAddr>() {
             Ok(ip) => {
                 param.set_ip(ip)?;
-                #[cfg(all(feature = "openssl", target_os = "linux"))]
+                #[cfg(feature = "openssl")]
                 {
                     self.roots.verify_ip = Some(ip);
                 }
             }
             Err(_) => {
                 param.set_host(host)?;
-                #[cfg(all(feature = "openssl", target_os = "linux"))]
+                #[cfg(feature = "openssl")]
                 {
                     self.roots.verify_host = Some(host.to_owned());
                 }
@@ -73,7 +73,7 @@ impl RootsBuilder {
     pub(super) fn build(self) -> CertStore {
         CertStore {
             store: Arc::new(self.store.build()),
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             roots: Arc::new(self.roots),
         }
     }
@@ -234,7 +234,7 @@ impl CertStoreBuilder {
 #[derive(Clone)]
 pub struct CertStore {
     pub(in crate::tls) store: Arc<X509Store>,
-    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    #[cfg(feature = "openssl")]
     pub(in crate::tls) roots: Arc<super::openssl::Roots>,
 }
 

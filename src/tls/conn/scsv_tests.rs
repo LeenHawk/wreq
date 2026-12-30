@@ -7,7 +7,7 @@ fn sends_scsv(options: TlsOptions) -> bool {
         .unwrap()
     {
         TlsHandshake::BoringSsl(ssl) => ssl,
-        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        #[cfg(feature = "openssl")]
         TlsHandshake::OpenSsl(_) => unreachable!("the default backend is BoringSSL"),
     };
     ssl.set_mode(SslMode::empty())

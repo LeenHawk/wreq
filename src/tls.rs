@@ -69,8 +69,8 @@ pub enum TlsBackend {
     /// Settings left unset use OpenSSL's defaults, including those in the system `openssl.cnf`.
     /// OpenSSL omits algorithms below its security level from the handshake; put
     /// `@SECLEVEL=<n>` in the cipher list to change the level.
-    #[cfg(all(feature = "openssl", target_os = "linux"))]
-    #[cfg_attr(docsrs, doc(cfg(all(feature = "openssl", target_os = "linux"))))]
+    #[cfg(feature = "openssl")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "openssl")))]
     OpenSsl,
 }
 

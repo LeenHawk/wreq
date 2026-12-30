@@ -88,7 +88,7 @@ parking_lot = ["dep:parking_lot", "http2/parking_lot"]
 # when multiple OpenSSL versions coexist in the same process.
 prefix-symbols = ["btls/prefix-symbols"]
 
-# Enable the OpenSSL 3 TLS backend, selected per client (Linux only).
+# Enable the OpenSSL 3 TLS backend, selected per client.
 # BoringSSL stays the default; its symbols are prefixed so both can be linked.
 openssl-vendored = ["openssl", "openssl/vendored"]
 openssl = ["dep:openssl", "dep:openssl-sys", "dep:tokio-openssl", "prefix-symbols"]
@@ -159,6 +159,11 @@ tokio-util = { version = "0.7.18", default-features = false, optional = true }
 ## hickory-dns
 hickory-resolver = { version = "0.26.0", optional = true }
 
+## OpenSSL TLS backend
+openssl = { version = "0.10.82", optional = true }
+openssl-sys = { version = "0.9.118", optional = true }
+tokio-openssl = { version = "0.6.5", optional = true }
+
 ## parking_lot
 parking_lot = { version = "0.12.5", optional = true }
 
@@ -177,11 +182,6 @@ system-configuration = { version = "0.7.0", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.186"
 
-## OpenSSL TLS backend
-[target.'cfg(target_os = "linux")'.dependencies]
-openssl = { version = "0.10.82", optional = true }
-openssl-sys = { version = "0.9.118", optional = true }
-tokio-openssl = { version = "0.6.5", optional = true }
 
 [dev-dependencies]
 wreq-rt = { version = "0.2.2-rc.1", features = ["tokio-rt", "compio-rt"] }

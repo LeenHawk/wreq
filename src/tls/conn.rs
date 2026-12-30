@@ -3,7 +3,7 @@
 #[macro_use]
 mod macros;
 mod ext;
-#[cfg(all(feature = "openssl", target_os = "linux"))]
+#[cfg(feature = "openssl")]
 pub(super) mod openssl;
 mod service;
 mod stream;
@@ -91,7 +91,7 @@ pub struct TlsConnectorBuilder {
 #[derive(Clone)]
 enum Backend {
     BoringSsl(SslConnector),
-    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    #[cfg(feature = "openssl")]
     OpenSsl(openssl::OpenSslConnector),
 }
 
@@ -157,7 +157,7 @@ impl TlsConnector {
                 cfg.set_verify_hostname(verify_hostname);
                 Ok(TlsHandshake::BoringSsl(cfg.into_ssl(host)?))
             }
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             Backend::OpenSsl(ssl) => ssl
                 .session(host, true, verify_hostname, None)
                 .map(TlsHandshake::OpenSsl),
@@ -169,7 +169,7 @@ impl TlsConnector {
             Backend::BoringSsl(ssl) => self
                 .setup_boringssl(ssl, descriptor)
                 .map(TlsHandshake::BoringSsl),
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             Backend::OpenSsl(ssl) => {
                 let host = descriptor.uri().host().ok_or("URI missing host")?;
                 let mut session = ssl.session(
@@ -378,7 +378,7 @@ impl TlsConnectorBuilder {
     pub(crate) fn build_for_request(&self, opts: &TlsOptions) -> crate::Result<TlsConnector> {
         // Request overrides create a fresh SSL_CTX for every connection. Its tickets
         // could never be reused and would accumulate in the client's session store.
-        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        #[cfg(feature = "openssl")]
         if self.backend == TlsBackend::OpenSsl && opts.pre_shared_key {
             return Err(Error::builder(
                 "OpenSSL pre_shared_key requires client-level TLS options",
@@ -422,7 +422,7 @@ impl TlsConnectorBuilder {
             random_aes_hw_override: opts.random_aes_hw_override,
         };
 
-        #[cfg(all(feature = "openssl", target_os = "linux"))]
+        #[cfg(feature = "openssl")]
         if self.backend == TlsBackend::OpenSsl {
             let ssl =
                 openssl::OpenSslConnector::new(self, &opts, min_tls_version, max_tls_version)?;
@@ -724,7 +724,7 @@ mod tests {
         );
         let client = match connector.setup_ssl2(descriptor).unwrap() {
             TlsHandshake::BoringSsl(ssl) => ssl,
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             TlsHandshake::OpenSsl(_) => unreachable!("the default backend is BoringSSL"),
         };
 

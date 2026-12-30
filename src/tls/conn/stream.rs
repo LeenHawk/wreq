@@ -15,14 +15,14 @@ use crate::tls::TlsInfo;
 /// A configured session whose handshake has not started.
 pub enum TlsHandshake {
     BoringSsl(btls::ssl::Ssl),
-    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    #[cfg(feature = "openssl")]
     OpenSsl(openssl::ssl::Ssl),
 }
 
 /// An established TLS stream.
 pub enum TlsStream<T> {
     BoringSsl(tokio_btls::SslStream<T>),
-    #[cfg(all(feature = "openssl", target_os = "linux"))]
+    #[cfg(feature = "openssl")]
     OpenSsl(tokio_openssl::SslStream<T>),
 }
 
@@ -31,7 +31,7 @@ macro_rules! with_stream {
     ($value:expr, $stream:ident => $body:expr) => {
         match $value {
             TlsStream::BoringSsl($stream) => $body,
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             TlsStream::OpenSsl($stream) => $body,
         }
     };
@@ -49,7 +49,7 @@ impl TlsHandshake {
                 Pin::new(&mut stream).connect().await?;
                 Ok(TlsStream::BoringSsl(stream))
             }
-            #[cfg(all(feature = "openssl", target_os = "linux"))]
+            #[cfg(feature = "openssl")]
             TlsHandshake::OpenSsl(ssl) => {
                 let mut stream = tokio_openssl::SslStream::new(ssl, io)?;
                 match Pin::new(&mut stream).connect().await {
